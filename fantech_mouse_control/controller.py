@@ -60,6 +60,7 @@ STAGE_COLOR_PALETTE = [
 # RongYuan RY6601 Feature Report Opcodes
 CMD_SET_BUTTON = 0x00
 CMD_SET_PROFILE = 0x02
+CMD_SET_MACRO = 0x03
 CMD_SET_DEBOUNCE = 0x04
 CMD_SET_SCROLL_UP = 0x05
 CMD_SET_SLEEP_24G = 0x06
@@ -71,11 +72,14 @@ CMD_SET_LOD = 0x11
 CMD_SET_ANGLE_SNAP = 0x12
 CMD_SET_RIPPLE = 0x13
 CMD_SET_MOTION_SYNC = 0x14
+CMD_SET_ANGLE = 0x18
 
 CMD_GET_BUTTONS = 0x81
 CMD_GET_VERSION_ID = 0x8F
 CMD_GET_DPI = 0x90
 CMD_GET_ALL_PARAMS = 0x9F
+
+PROFILE_COUNT = 4
 
 # Physical WG14E button slots (indices 0..5 in the 64-byte button matrix)
 BUTTON_SLOTS = [
@@ -87,7 +91,7 @@ BUTTON_SLOTS = [
     (5, "DPI Button", "Bottom cycle switch"),
 ]
 
-# Verified 4-byte RongYuan keycodes
+# Verified 4-byte RongYuan keycodes (Mouse, DPI, Media, Shortcuts)
 BUTTON_ACTIONS: List[Tuple[str, Tuple[int, int, int, int]]] = [
     ("Left Click", (1, 0, 240, 0)),
     ("Right Click", (1, 0, 241, 0)),
@@ -97,11 +101,18 @@ BUTTON_ACTIONS: List[Tuple[str, Tuple[int, int, int, int]]] = [
     ("DPI Cycle", (20, 0, 0, 0)),
     ("DPI +", (20, 0, 1, 0)),
     ("DPI −", (20, 0, 2, 0)),
+    ("Play / Pause", (3, 0, 205, 0)),
+    ("Volume Up", (3, 0, 233, 0)),
+    ("Volume Down", (3, 0, 234, 0)),
+    ("Mute", (3, 0, 226, 0)),
+    ("Next Track", (3, 0, 181, 0)),
+    ("Previous Track", (3, 0, 182, 0)),
     ("Copy (Ctrl+C)", (0, 0, 224, 6)),
     ("Paste (Ctrl+V)", (0, 0, 224, 25)),
     ("Cut (Ctrl+X)", (0, 0, 224, 27)),
     ("Show Desktop (Super+D)", (0, 0, 227, 7)),
     ("Print Screen", (0, 0, 70, 0)),
+    ("Calculator", (3, 0, 146, 1)),
     ("Disabled", (0, 0, 0, 0)),
 ]
 
@@ -113,6 +124,107 @@ DEFAULT_BUTTON_CODES: List[Tuple[int, int, int, int]] = [
     (1, 0, 243, 0),
     (20, 0, 0, 0),
 ]
+
+# Standard USB HID Keyboard Usage IDs for custom shortcuts & macro recording
+HID_MOD_CTRL = 224
+HID_MOD_SHIFT = 225
+HID_MOD_ALT = 226
+HID_MOD_SUPER = 227
+
+HID_KEY_NAME_TO_CODE = {
+    **{chr(ord("A") + i): 4 + i for i in range(26)},
+    "1": 30, "2": 31, "3": 32, "4": 33, "5": 34,
+    "6": 35, "7": 36, "8": 37, "9": 38, "0": 39,
+    "Return": 40, "Escape": 41, "BackSpace": 42, "Tab": 43, "space": 44,
+    "minus": 45, "equal": 46, "bracketleft": 47, "bracketright": 48,
+    "backslash": 49, "semicolon": 51, "apostrophe": 52, "grave": 53,
+    "comma": 54, "period": 55, "slash": 56,
+    **{f"F{i}": 57 + i for i in range(1, 13)},
+    "Print": 70, "Insert": 73, "Home": 74, "Page_Up": 75,
+    "Delete": 76, "End": 77, "Page_Down": 78,
+    "Right": 79, "Left": 80, "Down": 81, "Up": 82,
+}
+HID_CODE_TO_NAME = {v: k for k, v in HID_KEY_NAME_TO_CODE.items()}
+HID_CODE_TO_NAME.update({
+    HID_MOD_CTRL: "Ctrl",
+    HID_MOD_SHIFT: "Shift",
+    HID_MOD_ALT: "Alt",
+    HID_MOD_SUPER: "Super",
+    240: "Left Click",
+    241: "Right Click",
+    242: "Middle Click",
+    243: "Back",
+    244: "Forward",
+})
+
+
+def describe_button_code(code: Tuple[int, int, int, int]) -> str:
+    """Human-readable label for any 4-byte RongYuan button code."""
+    for name, c in BUTTON_ACTIONS:
+        if c == code:
+            return name
+    if code[0] == 9:
+        modes = {0: "Once/N×", 1: "Toggle", 2: "Hold"}
+        return f"Macro #{code[2] + 1} ({modes.get(code[1], 'Run')})"
+    if code[0] == 0:
+        parts = [HID_CODE_TO_NAME.get(b, f"0x{b:02X}") for b in code[1:] if b != 0]
+        if parts:
+            return "+".join(parts)
+    return f"Custom ({code[0]:02X} {code[1]:02X} {code[2]:02X} {code[3]:02X})"
+
+
+@dataclass
+class MacroStep:
+    hid_code: int
+    is_down: bool
+    delay_ms: int = 25
+
+
+def encode_macro_buffer(steps: List[MacroStep], repeat_count: int = 1) -> bytes:
+    """Encode macro steps into RongYuan's 256-byte macro payload."""
+    buf = bytearray(256)
+    rc = max(1, min(int(repeat_count), 65535))
+    buf[0] = rc & 0xFF
+    buf[1] = (rc >> 8) & 0xFF
+    pos = 2
+    for st in steps:
+        delay = max(1, min(int(st.delay_ms), 65535))
+        needed = 2 if delay <= 127 else 4
+        if pos + needed > 256:
+            break
+        buf[pos] = st.hid_code & 0xFF
+        if delay <= 127:
+            buf[pos + 1] = (delay + 128) if st.is_down else delay
+            pos += 2
+        else:
+            buf[pos + 1] = 128 if st.is_down else 0
+            buf[pos + 2] = delay & 0xFF
+            buf[pos + 3] = (delay >> 8) & 0xFF
+            pos += 4
+    return bytes(buf)
+
+
+def build_macro_packets(macro_id: int, macro_buf: bytes) -> List[bytes]:
+    """Split a 256-byte macro buffer into 56-byte CMD_SET_MACRO (0x03) packets."""
+    chunks: List[bytes] = []
+    non_empty_count = 0
+    for i in range(5):
+        sl = macro_buf[i * 56 : (i + 1) * 56]
+        if any(sl):
+            non_empty_count = i + 1
+    non_empty_count = max(1, non_empty_count)
+
+    for i in range(non_empty_count):
+        sl = macro_buf[i * 56 : (i + 1) * 56]
+        pkt = bytearray(REPORT_LEN)
+        pkt[0] = CMD_SET_MACRO
+        pkt[1] = macro_id & 0xFF
+        pkt[2] = i
+        pkt[3] = 56
+        pkt[4] = 1 if i == non_empty_count - 1 else 0
+        pkt[8 : 8 + len(sl)] = sl
+        chunks.append(encode_bit7(pkt))
+    return chunks
 
 
 def _hidiocsfeature(length: int) -> int:
@@ -175,10 +287,12 @@ class MouseState:
     )
     polling_rate: int = 1000
     debounce_ms: int = 3
+    scroll_debounce_ms: int = 3
     lod_mm: int = 1
     angle_snapping: bool = False
     ripple_control: bool = False
     motion_sync: bool = True
+    sensor_angle: int = 0
     sleep_24g_sec: int = 600
     sleep_bt_sec: int = 600
     button_codes: List[Tuple[int, int, int, int]] = field(
@@ -209,10 +323,12 @@ class MouseState:
             ],
             polling_rate=self.polling_rate,
             debounce_ms=self.debounce_ms,
+            scroll_debounce_ms=self.scroll_debounce_ms,
             lod_mm=self.lod_mm,
             angle_snapping=self.angle_snapping,
             ripple_control=self.ripple_control,
             motion_sync=self.motion_sync,
+            sensor_angle=self.sensor_angle,
             sleep_24g_sec=self.sleep_24g_sec,
             sleep_bt_sec=self.sleep_bt_sec,
             button_codes=list(self.button_codes),
@@ -227,10 +343,12 @@ class MouseState:
             tuple((s.x, s.y, s.color_hex.upper()) for s in self.dpi_stages),
             self.polling_rate,
             self.debounce_ms,
+            self.scroll_debounce_ms,
             self.lod_mm,
             self.angle_snapping,
             self.ripple_control,
             self.motion_sync,
+            self.sensor_angle,
             self.sleep_24g_sec,
             self.sleep_bt_sec,
             tuple(self.button_codes),
@@ -330,6 +448,7 @@ def parse_all_params(resp: bytes, state: MouseState) -> None:
         return
     state.current_profile = resp[8]
     state.debounce_ms = resp[9]
+    state.scroll_debounce_ms = resp[10]
     state.sleep_24g_sec = resp[11] | (resp[12] << 8)
     state.sleep_bt_sec = resp[13] | (resp[14] << 8)
     state.polling_rate = CODE_TO_RATE.get(resp[15], 1000)
@@ -337,6 +456,9 @@ def parse_all_params(resp: bytes, state: MouseState) -> None:
     state.angle_snapping = resp[17] == 1
     state.ripple_control = resp[18] == 1
     state.motion_sync = resp[19] == 1
+    if len(resp) > 39:
+        raw_angle = resp[39]
+        state.sensor_angle = raw_angle - 256 if raw_angle > 127 else raw_angle
 
 
 def parse_dpi_response(resp: bytes, state: MouseState) -> None:
@@ -584,18 +706,41 @@ class Wg14eController:
         ok = self.set_dpi(state)
         ok = self.set_polling_rate(state.polling_rate) and ok
         ok = self.set_debounce(state.debounce_ms) and ok
+        ok = self.set_scroll_debounce(state.scroll_debounce_ms) and ok
         ok = self.set_lod(state.lod_mm) and ok
         ok = self.set_angle_snapping(state.angle_snapping) and ok
         ok = self.set_ripple_control(state.ripple_control) and ok
         ok = self.set_motion_sync(state.motion_sync) and ok
+        ok = self.set_sensor_angle(state.sensor_angle) and ok
         ok = self.set_sleep_24g(state.sleep_24g_sec) and ok
         ok = self.set_sleep_bt(state.sleep_bt_sec) and ok
         for slot, code in enumerate(state.button_codes):
             ok = self.set_button(slot, code) and ok
         return ok
 
+    def set_profile(self, profile_idx: int) -> bool:
+        idx = max(0, min(int(profile_idx), PROFILE_COUNT - 1))
+        return self.send_command(encode_bit7([CMD_SET_PROFILE, idx]), delay=0.12)
+
     def set_button(self, slot: int, code: Tuple[int, int, int, int]) -> bool:
         return self.send_command(build_set_button_packet(slot, code), delay=0.06)
+
+    def set_macro(self, macro_id: int, steps: List[MacroStep], repeat_count: int = 1) -> bool:
+        buf = encode_macro_buffer(steps, repeat_count=repeat_count)
+        pkts = build_macro_packets(macro_id, buf)
+        ok = True
+        for pkt in pkts:
+            ok = self.send_command(pkt, delay=0.06) and ok
+        return ok
+
+    def set_scroll_debounce(self, ms: int) -> bool:
+        val = max(0, min(int(ms), 20))
+        return self.send_command(encode_bit7([CMD_SET_SCROLL_UP, val]))
+
+    def set_sensor_angle(self, degrees: int) -> bool:
+        deg = max(-30, min(int(degrees), 30))
+        val = deg & 0xFF
+        return self.send_command(encode_bit7([CMD_SET_ANGLE, val]))
 
     def set_dpi(self, state: MouseState) -> bool:
         pkt = build_set_dpi_packet(

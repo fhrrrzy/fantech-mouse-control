@@ -24,12 +24,21 @@ from fantech_mouse_control.controller import (  # noqa: E402
     BUTTON_SLOTS,
     DPI_STEP,
     MAX_DPI,
+    MAX_DPI_STAGES,
     MIN_DPI,
     POLLING_RATES,
+    PROFILE_COUNT,
     SLEEP_PRESETS_SEC,
     STAGE_COLOR_PALETTE,
+    DpiStage,
+    MacroStep,
     MouseState,
     Wg14eController,
+    describe_button_code,
+)
+from fantech_mouse_control.dialogs import (  # noqa: E402
+    MacroStudioDialog,
+    ShortcutRecorderDialog,
 )
 from fantech_mouse_control.widgets import VirtualMouseWidget  # noqa: E402
 
@@ -151,6 +160,8 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._updating_ui = False
         self._dpi_debounce_id: Optional[int] = None
         self._debounce_slider_timer: Optional[int] = None
+        self._scroll_debounce_timer: Optional[int] = None
+        self._angle_slider_timer: Optional[int] = None
 
         self._stage_rows: List[tuple[Gtk.Button, Gtk.Label]] = []
         self._last_css_signature: Optional[tuple] = None
@@ -220,7 +231,8 @@ class FantechMouseWindow(Adw.ApplicationWindow):
     def _build_header_bar(self) -> Adw.HeaderBar:
         hb = Adw.HeaderBar()
 
-        # Left: Device status pill
+        # Left: Device status pill + Profile selector
+        left_box = Gtk.Box(spacing=8)
         pill = Gtk.Box(spacing=6)
         pill.add_css_class("device-pill")
         self._status_dot = Gtk.Label(label="●")
@@ -228,7 +240,15 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._device_lbl = Gtk.Label(label="Fantech YARI E WG14E")
         pill.append(self._status_dot)
         pill.append(self._device_lbl)
-        hb.pack_start(pill)
+        left_box.append(pill)
+
+        self._profile_dropdown = Gtk.DropDown.new_from_strings(
+            [f"Profile {i + 1}" for i in range(PROFILE_COUNT)]
+        )
+        self._profile_dropdown.set_tooltip_text("Switch onboard mouse profile")
+        self._profile_dropdown.connect("notify::selected", self._on_profile_changed)
+        left_box.append(self._profile_dropdown)
+        hb.pack_start(left_box)
 
         # Center: Mode switcher
         self._mode_stack = Gtk.Stack()
@@ -420,6 +440,41 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._dpi_scale.connect("value-changed", self._on_dpi_slider_changed)
         box.append(self._dpi_scale)
 
+        # Independent X/Y DPI toggle + Y-axis slider
+        xy_row = Gtk.Box(spacing=8)
+        xy_lbl = Gtk.Label(label="Independent X / Y DPI")
+        xy_lbl.set_xalign(0)
+        xy_lbl.set_hexpand(True)
+        xy_lbl.add_css_class("dim-label")
+        self._xy_switch = Gtk.Switch()
+        self._xy_switch.set_valign(Gtk.Align.CENTER)
+        self._xy_switch.connect("notify::active", self._on_xy_toggled)
+        xy_row.append(xy_lbl)
+        xy_row.append(self._xy_switch)
+        box.append(xy_row)
+
+        self._y_dpi_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        y_hdr = Gtk.Box()
+        y_lbl = Gtk.Label(label="Y-AXIS DPI")
+        y_lbl.add_css_class("section-label")
+        y_lbl.set_xalign(0)
+        y_lbl.set_hexpand(True)
+        self._dpi_y_lbl = Gtk.Label(label="800 DPI")
+        self._dpi_y_lbl.add_css_class("mono-chip")
+        y_hdr.append(y_lbl)
+        y_hdr.append(self._dpi_y_lbl)
+        self._y_dpi_box.append(y_hdr)
+
+        self._dpi_y_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, MIN_DPI, MAX_DPI, DPI_STEP
+        )
+        self._dpi_y_scale.set_draw_value(False)
+        self._dpi_y_scale.set_value(800)
+        self._dpi_y_scale.connect("value-changed", self._on_dpi_y_slider_changed)
+        self._y_dpi_box.append(self._dpi_y_scale)
+        self._y_dpi_box.set_visible(False)
+        box.append(self._y_dpi_box)
+
         # Quick DPI jump presets
         preset_row = Gtk.Box(spacing=6)
         preset_row.set_homogeneous(True)
@@ -449,12 +504,28 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             self._swatch_buttons.append((hex_col.upper(), btn))
         box.append(swatch_box)
 
-        # All DPI Stages List
+        # All DPI Stages List + Add/Remove Controls
+        stages_hdr = Gtk.Box(spacing=6)
+        stages_hdr.set_margin_top(6)
         stages_lbl = Gtk.Label(label="ONBOARD DPI STAGES")
         stages_lbl.add_css_class("section-label")
         stages_lbl.set_xalign(0)
-        stages_lbl.set_margin_top(6)
-        box.append(stages_lbl)
+        stages_lbl.set_hexpand(True)
+
+        self._remove_stage_btn = Gtk.Button(icon_name="list-remove-symbolic")
+        self._remove_stage_btn.add_css_class("flat")
+        self._remove_stage_btn.set_tooltip_text("Remove active DPI stage")
+        self._remove_stage_btn.connect("clicked", self._on_remove_stage_clicked)
+
+        self._add_stage_btn = Gtk.Button(icon_name="list-add-symbolic")
+        self._add_stage_btn.add_css_class("flat")
+        self._add_stage_btn.set_tooltip_text("Add DPI stage (up to 6)")
+        self._add_stage_btn.connect("clicked", self._on_add_stage_clicked)
+
+        stages_hdr.append(stages_lbl)
+        stages_hdr.append(self._remove_stage_btn)
+        stages_hdr.append(self._add_stage_btn)
+        box.append(stages_hdr)
 
         self._stages_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.append(self._stages_list_box)
@@ -488,6 +559,27 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             self._button_rows[slot] = row
 
         box.append(group)
+
+        # Custom Shortcut & Macro Studio launchers
+        adv_lbl = Gtk.Label(label="CUSTOM SHORTCUTS & MACROS")
+        adv_lbl.add_css_class("section-label")
+        adv_lbl.set_xalign(0)
+        adv_lbl.set_margin_top(4)
+        box.append(adv_lbl)
+
+        adv_btns = Gtk.Box(spacing=8)
+        adv_btns.set_homogeneous(True)
+
+        shortcut_btn = Gtk.Button(label="Custom Shortcut…")
+        shortcut_btn.connect("clicked", self._on_open_shortcut_dialog)
+
+        macro_btn = Gtk.Button(label="Macro Studio…")
+        macro_btn.connect("clicked", self._on_open_macro_dialog)
+
+        adv_btns.append(shortcut_btn)
+        adv_btns.append(macro_btn)
+        box.append(adv_btns)
+
         return box
 
     # ------------------------------------------------------------------
@@ -551,6 +643,46 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._debounce_scale.set_value(3)
         self._debounce_scale.connect("value-changed", self._on_debounce_changed)
         box.append(self._debounce_scale)
+
+        # Scroll Wheel Debounce Time
+        sc_hdr = Gtk.Box()
+        sc_lbl = Gtk.Label(label="SCROLL WHEEL DEBOUNCE")
+        sc_lbl.add_css_class("section-label")
+        sc_lbl.set_xalign(0)
+        sc_lbl.set_hexpand(True)
+        self._scroll_deb_lbl = Gtk.Label(label="3 ms")
+        self._scroll_deb_lbl.add_css_class("mono-chip")
+        sc_hdr.append(sc_lbl)
+        sc_hdr.append(self._scroll_deb_lbl)
+        box.append(sc_hdr)
+
+        self._scroll_deb_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 0, 20, 1
+        )
+        self._scroll_deb_scale.set_draw_value(False)
+        self._scroll_deb_scale.set_value(3)
+        self._scroll_deb_scale.connect("value-changed", self._on_scroll_debounce_changed)
+        box.append(self._scroll_deb_scale)
+
+        # Sensor Angle Rotation
+        ang_hdr = Gtk.Box()
+        ang_lbl = Gtk.Label(label="SENSOR ANGLE ROTATION")
+        ang_lbl.add_css_class("section-label")
+        ang_lbl.set_xalign(0)
+        ang_lbl.set_hexpand(True)
+        self._angle_lbl = Gtk.Label(label="0°")
+        self._angle_lbl.add_css_class("mono-chip")
+        ang_hdr.append(ang_lbl)
+        ang_hdr.append(self._angle_lbl)
+        box.append(ang_hdr)
+
+        self._angle_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, -30, 30, 1
+        )
+        self._angle_scale.set_draw_value(False)
+        self._angle_scale.set_value(0)
+        self._angle_scale.connect("value-changed", self._on_angle_changed)
+        box.append(self._angle_scale)
 
         # Sensor Tuning Switches
         sensor_lbl = Gtk.Label(label="PAW3311 SENSOR TUNING")
@@ -688,10 +820,25 @@ class FantechMouseWindow(Adw.ApplicationWindow):
                 self._status_dot.add_css_class("status-dot-off")
                 self._device_lbl.set_label("WG14E Disconnected")
 
+            # Profile dropdown
+            if 0 <= st.current_profile < PROFILE_COUNT:
+                self._profile_dropdown.set_selected(st.current_profile)
+
             # Active DPI controls
             active = st.active_stage
             self._dpi_scale.set_value(active.x)
-            self._dpi_value_lbl.set_label(f"{active.x:,} DPI")
+            self._dpi_y_scale.set_value(active.y)
+            has_split_xy = active.x != active.y
+            if has_split_xy:
+                self._xy_switch.set_active(True)
+            show_y = self._xy_switch.get_active() or has_split_xy
+            self._y_dpi_box.set_visible(show_y)
+            self._dpi_value_lbl.set_label(
+                f"X: {active.x:,} DPI" if show_y else f"{active.x:,} DPI"
+            )
+            self._dpi_y_lbl.set_label(f"Y: {active.y:,} DPI")
+            self._add_stage_btn.set_sensitive(len(st.dpi_stages) < MAX_DPI_STAGES)
+            self._remove_stage_btn.set_sensitive(len(st.dpi_stages) > 1)
 
             # Highlight active swatch
             cur_hex = active.color_hex.upper()
@@ -750,7 +897,10 @@ class FantechMouseWindow(Adw.ApplicationWindow):
 
             for idx, (btn, val_lbl) in enumerate(self._stage_rows):
                 stage = st.dpi_stages[idx]
-                val_lbl.set_label(f"{stage.x:,} DPI")
+                lbl_txt = (
+                    f"{stage.x:,} × {stage.y:,}" if stage.x != stage.y else f"{stage.x:,} DPI"
+                )
+                val_lbl.set_label(lbl_txt)
                 if idx == st.current_dpi_index:
                     btn.add_css_class("active-stage")
                 else:
@@ -768,9 +918,13 @@ class FantechMouseWindow(Adw.ApplicationWindow):
                 if mm == st.lod_mm:
                     btn.add_css_class("active-rate")
 
-            # Debounce & Sensor switches
+            # Debounce, Scroll Debounce, Sensor Angle & Sensor switches
             self._debounce_scale.set_value(st.debounce_ms)
             self._debounce_val_lbl.set_label(f"{st.debounce_ms} ms")
+            self._scroll_deb_scale.set_value(st.scroll_debounce_ms)
+            self._scroll_deb_lbl.set_label(f"{st.scroll_debounce_ms} ms")
+            self._angle_scale.set_value(st.sensor_angle)
+            self._angle_lbl.set_label(f"{st.sensor_angle:+d}°" if st.sensor_angle else "0°")
             self._sw_motion_sync.set_active(st.motion_sync)
             self._sw_angle_snap.set_active(st.angle_snapping)
             self._sw_ripple.set_active(st.ripple_control)
@@ -783,8 +937,14 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             code_to_idx = {code: i for i, (_name, code) in enumerate(BUTTON_ACTIONS)}
             for slot, row in self._button_rows.items():
                 if slot < len(st.button_codes):
-                    idx = code_to_idx.get(st.button_codes[slot], 0)
-                    row.set_selected(idx)
+                    code = st.button_codes[slot]
+                    idx = code_to_idx.get(code)
+                    default_sub = BUTTON_SLOTS[slot][2]
+                    if idx is not None:
+                        row.set_selected(idx)
+                        row.set_subtitle(default_sub)
+                    else:
+                        row.set_subtitle(f"Active: {describe_button_code(code)}")
 
             # Footer telemetry chips
             self._chip_fw.set_label(f"FW {st.fw_version}")
@@ -843,14 +1003,75 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._sync_ui_from_state()
         self._push_dpi_to_hardware()
 
+    def _on_profile_changed(self, dropdown: Gtk.DropDown, _param: object) -> None:
+        if self._updating_ui:
+            return
+        prof = dropdown.get_selected()
+        if prof == self._state.current_profile:
+            return
+
+        def done(res: object) -> None:
+            if isinstance(res, Exception) or not res:
+                self._toast("Failed to switch onboard profile")
+            else:
+                self._refresh_from_hardware(show_toast=True)
+
+        self._run_async(lambda: self._ctrl.set_profile(prof), done)
+
+    def _on_xy_toggled(self, switch: Gtk.Switch, _param: object) -> None:
+        if self._updating_ui:
+            return
+        split = switch.get_active()
+        self._y_dpi_box.set_visible(split)
+        if not split:
+            self._state.active_stage.y = self._state.active_stage.x
+            self._sync_ui_from_state()
+            self._push_dpi_to_hardware()
+        else:
+            self._sync_ui_from_state()
+
+    def _on_dpi_y_slider_changed(self, scale: Gtk.Scale) -> None:
+        if self._updating_ui:
+            return
+        raw = int(round(scale.get_value() / DPI_STEP) * DPI_STEP)
+        dpi_y = max(MIN_DPI, min(raw, MAX_DPI))
+        self._state.active_stage.y = dpi_y
+        self._dpi_y_lbl.set_label(f"Y: {dpi_y:,} DPI")
+        if self._dpi_debounce_id is not None:
+            GLib.source_remove(self._dpi_debounce_id)
+        self._dpi_debounce_id = GLib.timeout_add(160, self._flush_dpi_slider)
+
+    def _on_add_stage_clicked(self, _btn: Gtk.Button) -> None:
+        if len(self._state.dpi_stages) >= MAX_DPI_STAGES:
+            return
+        palette_hex = STAGE_COLOR_PALETTE[len(self._state.dpi_stages) % len(STAGE_COLOR_PALETTE)][0]
+        last_dpi = self._state.dpi_stages[-1].x if self._state.dpi_stages else 800
+        new_dpi = min(MAX_DPI, last_dpi + 800)
+        self._state.dpi_stages.append(DpiStage(x=new_dpi, y=new_dpi, color_hex=palette_hex))
+        self._state.current_dpi_index = len(self._state.dpi_stages) - 1
+        self._sync_ui_from_state()
+        self._push_dpi_to_hardware()
+
+    def _on_remove_stage_clicked(self, _btn: Gtk.Button) -> None:
+        if len(self._state.dpi_stages) <= 1:
+            return
+        idx = self._state.current_dpi_index
+        self._state.dpi_stages.pop(idx)
+        self._state.current_dpi_index = max(0, min(idx, len(self._state.dpi_stages) - 1))
+        self._sync_ui_from_state()
+        self._push_dpi_to_hardware()
+
     def _on_dpi_slider_changed(self, scale: Gtk.Scale) -> None:
         if self._updating_ui:
             return
         raw = int(round(scale.get_value() / DPI_STEP) * DPI_STEP)
         dpi = max(MIN_DPI, min(raw, MAX_DPI))
         self._state.active_stage.x = dpi
-        self._state.active_stage.y = dpi
-        self._dpi_value_lbl.set_label(f"{dpi:,} DPI")
+        if not self._xy_switch.get_active():
+            self._state.active_stage.y = dpi
+        self._dpi_value_lbl.set_label(
+            f"X: {dpi:,} DPI" if self._xy_switch.get_active() else f"{dpi:,} DPI"
+        )
         self._visualizer.update_visual(
             connected=self._state.connected,
             dpi=dpi,
@@ -929,6 +1150,97 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._sync_ui_from_state()
         self._run_async(lambda: self._ctrl.set_debounce(ms))
         return False
+
+    def _on_scroll_debounce_changed(self, scale: Gtk.Scale) -> None:
+        if self._updating_ui:
+            return
+        ms = int(round(scale.get_value()))
+        self._state.scroll_debounce_ms = ms
+        self._scroll_deb_lbl.set_label(f"{ms} ms")
+        if self._scroll_debounce_timer is not None:
+            GLib.source_remove(self._scroll_debounce_timer)
+        self._scroll_debounce_timer = GLib.timeout_add(160, self._flush_scroll_debounce)
+
+    def _flush_scroll_debounce(self) -> bool:
+        self._scroll_debounce_timer = None
+        ms = self._state.scroll_debounce_ms
+        self._sync_ui_from_state()
+        self._run_async(lambda: self._ctrl.set_scroll_debounce(ms))
+        return False
+
+    def _on_angle_changed(self, scale: Gtk.Scale) -> None:
+        if self._updating_ui:
+            return
+        deg = int(round(scale.get_value()))
+        self._state.sensor_angle = deg
+        self._angle_lbl.set_label(f"{deg:+d}°" if deg else "0°")
+        if self._angle_slider_timer is not None:
+            GLib.source_remove(self._angle_slider_timer)
+        self._angle_slider_timer = GLib.timeout_add(160, self._flush_angle)
+
+    def _flush_angle(self) -> bool:
+        self._angle_slider_timer = None
+        deg = self._state.sensor_angle
+        self._sync_ui_from_state()
+        self._run_async(lambda: self._ctrl.set_sensor_angle(deg))
+        return False
+
+    def _on_open_shortcut_dialog(self, _btn: Gtk.Button) -> None:
+        dlg = ShortcutRecorderDialog(self._apply_custom_button_code)
+        dlg.present(self)
+
+    def _on_open_macro_dialog(self, _btn: Gtk.Button) -> None:
+        dlg = MacroStudioDialog(self._apply_recorded_macro)
+        dlg.present(self)
+
+    def _apply_custom_button_code(
+        self, slot: int, code: tuple[int, int, int, int]
+    ) -> None:
+        left_click_code = (1, 0, 240, 0)
+        if slot == 0 and code != left_click_code:
+            other_has_left = any(
+                c == left_click_code
+                for i, c in enumerate(self._state.button_codes)
+                if i != slot
+            )
+            if not other_has_left:
+                self._toast("Keep at least one button mapped to Left Click")
+                return
+        self._state.button_codes[slot] = code
+        self._sync_ui_from_state()
+
+        def done(res: object) -> None:
+            if isinstance(res, Exception) or not res:
+                self._toast("Failed to write custom shortcut")
+            else:
+                self._toast(f"{BUTTON_SLOTS[slot][1]} → {describe_button_code(code)}")
+
+        self._run_async(lambda: self._ctrl.set_button(slot, code), done)
+
+    def _apply_recorded_macro(
+        self,
+        slot: int,
+        macro_id: int,
+        mode: int,
+        repeat_count: int,
+        steps: List[MacroStep],
+    ) -> None:
+        macro_code = (9, mode, macro_id, 0)
+        self._state.button_codes[slot] = macro_code
+        self._sync_ui_from_state()
+
+        def upload_and_bind() -> bool:
+            ok1 = self._ctrl.set_macro(macro_id, steps, repeat_count=repeat_count)
+            ok2 = self._ctrl.set_button(slot, macro_code)
+            return ok1 and ok2
+
+        def done(res: object) -> None:
+            if isinstance(res, Exception) or not res:
+                self._toast("Failed to upload macro to mouse")
+            else:
+                self._toast(f"Uploaded Macro #{macro_id + 1} → {BUTTON_SLOTS[slot][1]}")
+
+        self._run_async(upload_and_bind, done)
 
     def _on_motion_sync_toggled(self, row: Adw.SwitchRow, _param: object) -> None:
         if self._updating_ui:

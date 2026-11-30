@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.0] - 2026-11-30
+
+### Added
+- **Multi-Profile Switching (`0x02`):** Switch between 4 onboard mouse profiles directly from the header bar.
+- **Add / Remove DPI Stages & Independent X/Y DPI (`0x10`):** Add or remove stages (`1–6` stages) and toggle independent X and Y axis DPI sliders.
+- **Media Keys & Custom Keyboard Shortcuts:** Added Media controls (Play/Pause, Vol+/−, Mute, Next/Prev, Calculator) plus a **Custom Shortcut Recorder** dialog to bind any key or modifier combo (`Ctrl+Shift+T`, `Alt+Tab`, `F5`, etc.) to any mouse button.
+- **Macro Studio Recorder (`0x03`):** Record multi-step keystroke sequences with millisecond timing, choose playback mode (Once/N×, Toggle, Hold), upload to onboard macro slots (`Macro #1–#8`), and bind to any mouse button.
+- **Scroll Wheel Debounce (`0x05`) & Sensor Angle Rotation (`0x18`):** Added `0–20 ms` scroll debounce and `-30°` to `+30°` sensor rotation controls to the Performance tab.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added

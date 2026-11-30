@@ -8,11 +8,16 @@ from fantech_mouse_control.controller import (
     CMD_GET_VERSION_ID,
     CMD_SET_BUTTON,
     CMD_SET_DPI,
+    CMD_SET_MACRO,
     DpiStage,
+    MacroStep,
     MouseState,
+    build_macro_packets,
     build_set_button_packet,
     build_set_dpi_packet,
+    describe_button_code,
     encode_bit7,
+    encode_macro_buffer,
     parse_all_params,
     parse_buttons_response,
     parse_dpi_response,
@@ -92,6 +97,34 @@ class TestWg14eProtocol(unittest.TestCase):
         self.assertEqual(pkt[1], 3)
         self.assertEqual(tuple(pkt[8:12]), (0, 0, 224, 6))
         self.assertEqual(pkt[7], (255 - (sum(pkt[:7]) & 0xFF)) & 0xFF)
+
+    def test_macro_encoding_and_packets(self) -> None:
+        steps = [
+            MacroStep(hid_code=4, is_down=True, delay_ms=20),
+            MacroStep(hid_code=4, is_down=False, delay_ms=250),
+        ]
+        buf = encode_macro_buffer(steps, repeat_count=3)
+        self.assertEqual(len(buf), 256)
+        self.assertEqual(buf[0] | (buf[1] << 8), 3)
+        # First step: delay <= 127, down -> delay + 128
+        self.assertEqual(buf[2], 4)
+        self.assertEqual(buf[3], 148)
+        # Second step: delay > 127, up -> 0, then uint16 LE 250
+        self.assertEqual(buf[4], 4)
+        self.assertEqual(buf[5], 0)
+        self.assertEqual(buf[6] | (buf[7] << 8), 250)
+
+        pkts = build_macro_packets(2, buf)
+        self.assertEqual(len(pkts), 1)
+        self.assertEqual(pkts[0][0], CMD_SET_MACRO)
+        self.assertEqual(pkts[0][1], 2)
+        self.assertEqual(pkts[0][4], 1)  # last chunk
+        self.assertEqual(pkts[0][7], (255 - (sum(pkts[0][:7]) & 0xFF)) & 0xFF)
+
+    def test_describe_button_code(self) -> None:
+        self.assertEqual(describe_button_code((3, 0, 205, 0)), "Play / Pause")
+        self.assertEqual(describe_button_code((0, 224, 225, 23)), "Ctrl+Shift+T")
+        self.assertEqual(describe_button_code((9, 0, 0, 0)), "Macro #1 (Once/N×)")
 
 
 if __name__ == "__main__":

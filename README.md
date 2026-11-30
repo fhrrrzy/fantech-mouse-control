@@ -31,13 +31,13 @@ The **Fantech YARI E (WG14E)** wireless gaming mouse (`3151:5043`, PixArt PAW331
 
 ## Features
 
-- **Two-Pane Native Studio Layout:** Left inspector paired with a live top-down **Cairo Virtual WG14E Mouse** featuring a glowing DPI indicator LED, ambient color halo, instant `− / + Stage` switching, and a pinned **Revert / Reset Defaults** footer.
-- **Full Onboard DPI & LED Control:** Adjust DPI from `50` to `12,000 DPI` (50 DPI steps), switch active stages, and customize each stage's hardware LED color directly in onboard mouse memory.
-- **Onboard Button Remapping:** Remap all 6 physical buttons (Left, Right, Middle, Forward, Back, DPI Button) to mouse actions, DPI controls, or shortcuts (Copy, Paste, Cut, Show Desktop, Print Screen, Disabled) with a built-in Left Click safety guard.
+- **Two-Pane Native Studio Layout:** Left inspector paired with a live top-down **Cairo Virtual WG14E Mouse**, header **Multi-Profile Switcher (`Profile 1–4`)**, instant `− / + Stage` controls, live **2.4GHz Battery %**, and a pinned **Revert / Reset Defaults** footer.
+- **Full Onboard DPI & LED Control:** Add or remove stages (`1–6` stages), adjust `50–12,000 DPI` (step `50`), enable **Independent X/Y DPI**, and customize each stage's hardware LED color directly in onboard memory.
+- **Onboard Button Remapping, Custom Shortcuts & Macro Studio:** Remap all 6 physical buttons to mouse clicks, DPI controls, **Media Keys** (Play/Pause, Volume, Mute, Next/Prev), **Custom Keyboard Combos** (press any shortcut), or multi-step **Recorded Macros** (`Macro #1–#8`) with a Left Click safety guard.
 - **Performance & PAW3311 Sensor Tuning:**
-  - Polling Rate: `125 Hz`, `250 Hz`, `500 Hz`, `1000 Hz`
-  - Lift-Off Distance (LOD): `1 mm` / `2 mm`
-  - Click Debounce Time: `0–20 ms`
+  - Polling Rate: `125 / 250 / 500 / 1000 Hz`
+  - Lift-Off Distance (LOD): `1 mm / 2 mm`
+  - Click Debounce (`0–20 ms`), **Scroll Wheel Debounce** (`0–20 ms`), and **Sensor Angle Rotation** (`-30°..+30°`)
   - Sensor Toggles: **Motion Sync**, **Angle Snapping**, **Ripple Control**
   - Wireless Power Saving: Independent `2.4GHz` and `Bluetooth` sleep timeouts
 - **Zero-Lag Native Rendering & Hot-Plug:** Built with GTK 4, Libadwaita, and Cairo — event-driven offscreen surface caching (`0.078 ms/repaint`, `0%` idle CPU) and automatic `inotify` USB/dongle hot-plug detection.

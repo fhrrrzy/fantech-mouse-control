@@ -18,7 +18,7 @@ jobs:
           python-version: "3.12"
 
       - name: Compile check
-        run: python3 -m py_compile fantech_mouse_control/controller.py fantech_mouse_control/widgets.py fantech_mouse_control/app.py
+        run: python3 -m py_compile fantech_mouse_control/controller.py fantech_mouse_control/widgets.py fantech_mouse_control/dialogs.py fantech_mouse_control/app.py
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
