@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.1.0] - 2026-11-30
+
+### Added
+- **Buttons Tab:** Onboard button remapping for all 6 physical WG14E buttons (Left, Right, Middle, Forward, Back, DPI Button) to mouse clicks, DPI controls, system shortcuts (Copy, Paste, Cut, Show Desktop, Print Screen), or Disabled — with a Left Click safety guard.
+- **Hot-Plug Detection:** Event-driven Linux `inotify` (`Gio.FileMonitor` on `/dev`) automatically detects dongle/USB-C plug and unplug with 0% idle CPU.
+- **Sticky Revert & Reset Defaults Footer:** Pinned bottom action bar in the inspector pane with live `● Modified` tracking and one-click hardware revert.
+
+### Performance
+- Replaced the 25fps software Cairo timer with an event-driven offscreen `ImageSurface` cache (**78× faster repaints**: `6.14 ms` → `0.078 ms`, **0% idle CPU**), eliminating scrolling lag.
+- Updated stage rows and CSS in-place instead of rebuilding widgets on every state change, and serialized HID writes with a thread lock.
+
 ## [1.0.0] - 2026-11-30
 
 ### Added

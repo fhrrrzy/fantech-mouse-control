@@ -20,6 +20,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fantech_mouse_control.controller import (  # noqa: E402
+    BUTTON_ACTIONS,
+    BUTTON_SLOTS,
     DPI_STEP,
     MAX_DPI,
     MIN_DPI,
@@ -155,6 +157,9 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._swatch_buttons: List[tuple[str, Gtk.Button]] = []
         self._rate_buttons: dict[int, Gtk.Button] = {}
         self._lod_buttons: dict[int, Gtk.Button] = {}
+        self._button_rows: dict[int, Adw.ComboRow] = {}
+        self._hotplug_timer: Optional[int] = None
+        self._dev_monitor: Optional[Gio.FileMonitor] = None
 
         self._dynamic_css = Gtk.CssProvider()
         display = Gdk.Display.get_default()
@@ -172,7 +177,42 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         toolbar_view.add_top_bar(self._build_header_bar())
         toolbar_view.set_content(self._build_main_body())
 
+        self._setup_hotplug_monitor()
         self._refresh_from_hardware()
+
+    def _setup_hotplug_monitor(self) -> None:
+        """Event-driven inotify watch on /dev for hidraw plug/unplug (0% idle CPU)."""
+        try:
+            dev_dir = Gio.File.new_for_path("/dev")
+            self._dev_monitor = dev_dir.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self._dev_monitor.connect("changed", self._on_dev_changed)
+        except Exception:
+            self._dev_monitor = None
+
+    def _on_dev_changed(
+        self,
+        _monitor: Gio.FileMonitor,
+        file: Gio.File,
+        _other_file: Optional[Gio.File],
+        event_type: Gio.FileMonitorEvent,
+    ) -> None:
+        name = file.get_basename() or ""
+        if not name.startswith("hidraw"):
+            return
+        if event_type not in (
+            Gio.FileMonitorEvent.CREATED,
+            Gio.FileMonitorEvent.DELETED,
+        ):
+            return
+        if self._hotplug_timer is not None:
+            GLib.source_remove(self._hotplug_timer)
+        self._hotplug_timer = GLib.timeout_add(650, self._on_hotplug_settled)
+
+    def _on_hotplug_settled(self) -> bool:
+        self._hotplug_timer = None
+        was_connected = self._state.connected
+        self._refresh_from_hardware(show_toast=False, notify_hotplug=was_connected)
+        return False
 
     # ------------------------------------------------------------------
     # Header Bar
@@ -240,6 +280,7 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         inspector_scroll.set_vexpand(True)
 
         self._mode_stack.add_titled(self._build_dpi_tab(), "dpi", "DPI & Stages")
+        self._mode_stack.add_titled(self._build_buttons_tab(), "buttons", "Buttons")
         self._mode_stack.add_titled(self._build_perf_tab(), "perf", "Performance")
         inspector_scroll.set_child(self._mode_stack)
         inspector_col.append(inspector_scroll)
@@ -421,7 +462,36 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         return box
 
     # ------------------------------------------------------------------
-    # Tab 2: Performance & Sensor
+    # Tab 2: Buttons Remapping
+    # ------------------------------------------------------------------
+    def _build_buttons_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        hdr_lbl = Gtk.Label(label="ONBOARD BUTTON MAPPINGS")
+        hdr_lbl.add_css_class("section-label")
+        hdr_lbl.set_xalign(0)
+        box.append(hdr_lbl)
+
+        group = Adw.PreferencesGroup(
+            description="Changes write directly to the mouse onboard memory."
+        )
+        action_names = [name for name, _code in BUTTON_ACTIONS]
+        for slot, title, subtitle in BUTTON_SLOTS:
+            row = Adw.ComboRow(title=title, subtitle=subtitle)
+            row.set_model(Gtk.StringList.new(action_names))
+            row.connect("notify::selected", self._on_button_action_changed, slot)
+            group.add(row)
+            self._button_rows[slot] = row
+
+        box.append(group)
+        return box
+
+    # ------------------------------------------------------------------
+    # Tab 3: Performance & Sensor
     # ------------------------------------------------------------------
     def _build_perf_tab(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
@@ -554,7 +624,9 @@ class FantechMouseWindow(Adw.ApplicationWindow):
     def _toast(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast(title=message, timeout=2))
 
-    def _refresh_from_hardware(self, show_toast: bool = False) -> None:
+    def _refresh_from_hardware(
+        self, show_toast: bool = False, notify_hotplug: Optional[bool] = None
+    ) -> None:
         def done(res: object) -> None:
             if isinstance(res, Exception):
                 self._state.connected = False
@@ -565,7 +637,12 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             self._state = res
             self._baseline_state = res.clone()
             self._sync_ui_from_state()
-            if show_toast:
+            if notify_hotplug is not None and notify_hotplug != res.connected:
+                if res.connected:
+                    self._toast(f"Connected: {res.device_name} ({res.fw_version})")
+                else:
+                    self._toast("Fantech WG14E disconnected")
+            elif show_toast:
                 if res.connected:
                     self._toast(f"Synced WG14E ({res.active_stage.x} DPI · {res.polling_rate} Hz)")
                 else:
@@ -700,6 +777,13 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             # Sleep combos
             self._row_sleep_24g.set_selected(self._nearest_sleep_index(st.sleep_24g_sec))
             self._row_sleep_bt.set_selected(self._nearest_sleep_index(st.sleep_bt_sec))
+
+            # Button mapping combos
+            code_to_idx = {code: i for i, (_name, code) in enumerate(BUTTON_ACTIONS)}
+            for slot, row in self._button_rows.items():
+                if slot < len(st.button_codes):
+                    idx = code_to_idx.get(st.button_codes[slot], 0)
+                    row.set_selected(idx)
 
             # Footer telemetry chips
             self._chip_fw.set_label(f"FW {st.fw_version}")
@@ -884,6 +968,39 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         self._state.sleep_bt_sec = sec
         self._update_dirty_controls()
         self._run_async(lambda: self._ctrl.set_sleep_bt(sec))
+
+    def _on_button_action_changed(
+        self, row: Adw.ComboRow, _param: object, slot: int
+    ) -> None:
+        if self._updating_ui:
+            return
+        sel = row.get_selected()
+        if sel < 0 or sel >= len(BUTTON_ACTIONS):
+            return
+        label, new_code = BUTTON_ACTIONS[sel]
+        left_click_code = (1, 0, 240, 0)
+        # Safety guard: ensure at least one button remains mapped to Left Click
+        if slot == 0 and new_code != left_click_code:
+            other_has_left = any(
+                c == left_click_code
+                for i, c in enumerate(self._state.button_codes)
+                if i != slot
+            )
+            if not other_has_left:
+                self._toast("Keep at least one button mapped to Left Click")
+                self._sync_ui_from_state()
+                return
+
+        self._state.button_codes[slot] = new_code
+        self._update_dirty_controls()
+
+        def done(res: object) -> None:
+            if isinstance(res, Exception) or not res:
+                self._toast("Failed to update button mapping")
+            else:
+                self._toast(f"{BUTTON_SLOTS[slot][1]} → {label}")
+
+        self._run_async(lambda: self._ctrl.set_button(slot, new_code), done)
 
     def _on_open_web_driver(self, _action: Gio.SimpleAction, _param: object) -> None:
         Gtk.UriLauncher.new("https://qmk.top/").launch(self, None, None)

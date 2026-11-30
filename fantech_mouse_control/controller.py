@@ -44,6 +44,7 @@ STAGE_COLOR_PALETTE = [
 ]
 
 # RongYuan RY6601 Feature Report Opcodes
+CMD_SET_BUTTON = 0x00
 CMD_SET_PROFILE = 0x02
 CMD_SET_DEBOUNCE = 0x04
 CMD_SET_SCROLL_UP = 0x05
@@ -57,9 +58,47 @@ CMD_SET_ANGLE_SNAP = 0x12
 CMD_SET_RIPPLE = 0x13
 CMD_SET_MOTION_SYNC = 0x14
 
+CMD_GET_BUTTONS = 0x81
 CMD_GET_VERSION_ID = 0x8F
 CMD_GET_DPI = 0x90
 CMD_GET_ALL_PARAMS = 0x9F
+
+# Physical WG14E button slots (indices 0..5 in the 64-byte button matrix)
+BUTTON_SLOTS = [
+    (0, "Left Click", "Primary button"),
+    (1, "Right Click", "Secondary button"),
+    (2, "Middle Click", "Scroll wheel press"),
+    (3, "Forward", "Front thumb button"),
+    (4, "Back", "Rear thumb button"),
+    (5, "DPI Button", "Bottom cycle switch"),
+]
+
+# Verified 4-byte RongYuan keycodes
+BUTTON_ACTIONS: List[Tuple[str, Tuple[int, int, int, int]]] = [
+    ("Left Click", (1, 0, 240, 0)),
+    ("Right Click", (1, 0, 241, 0)),
+    ("Middle Click", (1, 0, 242, 0)),
+    ("Forward", (1, 0, 244, 0)),
+    ("Back", (1, 0, 243, 0)),
+    ("DPI Cycle", (20, 0, 0, 0)),
+    ("DPI +", (20, 0, 1, 0)),
+    ("DPI −", (20, 0, 2, 0)),
+    ("Copy (Ctrl+C)", (0, 0, 224, 6)),
+    ("Paste (Ctrl+V)", (0, 0, 224, 25)),
+    ("Cut (Ctrl+X)", (0, 0, 224, 27)),
+    ("Show Desktop (Super+D)", (0, 0, 227, 7)),
+    ("Print Screen", (0, 0, 70, 0)),
+    ("Disabled", (0, 0, 0, 0)),
+]
+
+DEFAULT_BUTTON_CODES: List[Tuple[int, int, int, int]] = [
+    (1, 0, 240, 0),
+    (1, 0, 241, 0),
+    (1, 0, 242, 0),
+    (1, 0, 244, 0),
+    (1, 0, 243, 0),
+    (20, 0, 0, 0),
+]
 
 
 def _hidiocsfeature(length: int) -> int:
@@ -127,6 +166,9 @@ class MouseState:
     motion_sync: bool = True
     sleep_24g_sec: int = 600
     sleep_bt_sec: int = 600
+    button_codes: List[Tuple[int, int, int, int]] = field(
+        default_factory=lambda: list(DEFAULT_BUTTON_CODES)
+    )
     battery_percent: Optional[int] = None
     battery_source: str = "2.4G / USB (LED Indicator)"
 
@@ -157,6 +199,7 @@ class MouseState:
             motion_sync=self.motion_sync,
             sleep_24g_sec=self.sleep_24g_sec,
             sleep_bt_sec=self.sleep_bt_sec,
+            button_codes=list(self.button_codes),
             battery_percent=self.battery_percent,
             battery_source=self.battery_source,
         )
@@ -174,6 +217,7 @@ class MouseState:
             self.motion_sync,
             self.sleep_24g_sec,
             self.sleep_bt_sec,
+            tuple(self.button_codes),
         )
 
 
@@ -286,6 +330,27 @@ def parse_dpi_response(resp: bytes, state: MouseState) -> None:
     state.dpi_stages = stages
 
 
+def parse_buttons_response(resp: bytes, state: MouseState) -> None:
+    if len(resp) < len(BUTTON_SLOTS) * 4:
+        return
+    codes: List[Tuple[int, int, int, int]] = []
+    for i in range(len(BUTTON_SLOTS)):
+        off = i * 4
+        codes.append((resp[off], resp[off + 1], resp[off + 2], resp[off + 3]))
+    state.button_codes = codes
+
+
+def build_set_button_packet(slot: int, code: Tuple[int, int, int, int]) -> bytes:
+    buf = bytearray(REPORT_LEN)
+    buf[0] = CMD_SET_BUTTON
+    buf[1] = slot & 0x0F
+    buf[8] = code[0] & 0xFF
+    buf[9] = code[1] & 0xFF
+    buf[10] = code[2] & 0xFF
+    buf[11] = code[3] & 0xFF
+    return encode_bit7(buf)
+
+
 def build_set_dpi_packet(profile: int, active_idx: int, stages: List[DpiStage]) -> bytes:
     buf = bytearray(REPORT_LEN)
     buf[0] = CMD_SET_DPI
@@ -395,6 +460,12 @@ class Wg14eController:
                 r_dpi = self._get_feature(fd)
                 parse_dpi_response(r_dpi, state)
 
+                # 4. Onboard button mappings
+                self._send_feature(fd, encode_bit7([CMD_GET_BUTTONS, state.current_profile, 1]))
+                time.sleep(0.045)
+                r_btn = self._get_feature(fd)
+                parse_buttons_response(r_btn, state)
+
                 state.connected = True
             finally:
                 os.close(fd)
@@ -412,7 +483,12 @@ class Wg14eController:
         ok = self.set_motion_sync(state.motion_sync) and ok
         ok = self.set_sleep_24g(state.sleep_24g_sec) and ok
         ok = self.set_sleep_bt(state.sleep_bt_sec) and ok
+        for slot, code in enumerate(state.button_codes):
+            ok = self.set_button(slot, code) and ok
         return ok
+
+    def set_button(self, slot: int, code: Tuple[int, int, int, int]) -> bool:
+        return self.send_command(build_set_button_packet(slot, code), delay=0.06)
 
     def set_dpi(self, state: MouseState) -> bool:
         pkt = build_set_dpi_packet(

@@ -6,12 +6,15 @@ from fantech_mouse_control.controller import (
     CMD_GET_ALL_PARAMS,
     CMD_GET_DPI,
     CMD_GET_VERSION_ID,
+    CMD_SET_BUTTON,
     CMD_SET_DPI,
     DpiStage,
     MouseState,
+    build_set_button_packet,
     build_set_dpi_packet,
     encode_bit7,
     parse_all_params,
+    parse_buttons_response,
     parse_dpi_response,
     parse_version_id,
 )
@@ -71,6 +74,23 @@ class TestWg14eProtocol(unittest.TestCase):
         self.assertEqual(pkt[3], 5)
         self.assertEqual(pkt[8] | (pkt[9] << 8), 400)
         self.assertEqual(pkt[10] | (pkt[11] << 8), 800)
+        self.assertEqual(pkt[7], (255 - (sum(pkt[:7]) & 0xFF)) & 0xFF)
+
+    def test_parse_and_build_buttons(self) -> None:
+        sample = bytes.fromhex(
+            "01 00 f0 00 01 00 f1 00 01 00 f2 00 01 00 f4 00 01 00 f3 00 14 00 00 00"
+            + " 00" * 40
+        )
+        st = MouseState()
+        parse_buttons_response(sample, st)
+        self.assertEqual(st.button_codes[0], (1, 0, 240, 0))
+        self.assertEqual(st.button_codes[3], (1, 0, 244, 0))
+        self.assertEqual(st.button_codes[5], (20, 0, 0, 0))
+
+        pkt = build_set_button_packet(3, (0, 0, 224, 6))
+        self.assertEqual(pkt[0], CMD_SET_BUTTON)
+        self.assertEqual(pkt[1], 3)
+        self.assertEqual(tuple(pkt[8:12]), (0, 0, 224, 6))
         self.assertEqual(pkt[7], (255 - (sum(pkt[:7]) & 0xFF)) & 0xFF)
 
 

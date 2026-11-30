@@ -23,21 +23,24 @@ The **Fantech YARI E (WG14E)** wireless gaming mouse (`3151:5043`, PixArt PAW331
 ### DPI & Onboard Stages
 ![DPI & Stages Studio](docs/screenshots/studio-dpi.png)
 
+### Onboard Button Remapping
+![Buttons Remapping Studio](docs/screenshots/studio-buttons.png)
+
 ### Performance & PAW3311 Sensor Tuning
 ![Performance & Sensor Studio](docs/screenshots/studio-performance.png)
 
 ## Features
 
-- **Two-Pane Native Studio Layout:** Left inspector paired with a live top-down **Cairo Virtual WG14E Mouse** featuring a glowing DPI indicator LED, ambient color halo, and instant `− / + Stage` switching.
+- **Two-Pane Native Studio Layout:** Left inspector paired with a live top-down **Cairo Virtual WG14E Mouse** featuring a glowing DPI indicator LED, ambient color halo, instant `− / + Stage` switching, and a pinned **Revert / Reset Defaults** footer.
 - **Full Onboard DPI & LED Control:** Adjust DPI from `50` to `12,000 DPI` (50 DPI steps), switch active stages, and customize each stage's hardware LED color directly in onboard mouse memory.
+- **Onboard Button Remapping:** Remap all 6 physical buttons (Left, Right, Middle, Forward, Back, DPI Button) to mouse actions, DPI controls, or shortcuts (Copy, Paste, Cut, Show Desktop, Print Screen, Disabled) with a built-in Left Click safety guard.
 - **Performance & PAW3311 Sensor Tuning:**
   - Polling Rate: `125 Hz`, `250 Hz`, `500 Hz`, `1000 Hz`
   - Lift-Off Distance (LOD): `1 mm` / `2 mm`
   - Click Debounce Time: `0–20 ms`
   - Sensor Toggles: **Motion Sync**, **Angle Snapping**, **Ripple Control**
   - Wireless Power Saving: Independent `2.4GHz` and `Bluetooth` sleep timeouts
-- **Battery Reporting:** Automatically reads live battery percentage via `UPower` when paired over Bluetooth 5.0; displays hardware LED indicator guidance when connected via 2.4GHz / USB.
-- **Lightweight & Native:** Built with GTK 4, Libadwaita, and Cairo — cached background rendering, animation pauses automatically when minimized, native Wayland & HiDPI support.
+- **Zero-Lag Native Rendering & Hot-Plug:** Built with GTK 4, Libadwaita, and Cairo — event-driven offscreen surface caching (`0.078 ms/repaint`, `0%` idle CPU) and automatic `inotify` USB/dongle hot-plug detection.
 
 ## Hardware Compatibility
 
