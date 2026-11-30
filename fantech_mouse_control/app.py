@@ -53,6 +53,19 @@ STUDIO_CSS = """
     background-color: alpha(@card_bg_color, 0.55);
     border-right: 1px solid alpha(@borders, 0.8);
 }
+.inspector-footer {
+    padding: 12px 16px;
+    border-top: 1px solid alpha(@borders, 0.8);
+    background-color: alpha(@window_bg_color, 0.65);
+}
+.dirty-badge {
+    font-size: 11px;
+    font-weight: 600;
+    color: #fbbf24;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: alpha(#fbbf24, 0.14);
+}
 .stage-card {
     border-radius: 18px;
     background-color: #111216;
@@ -132,11 +145,13 @@ class FantechMouseWindow(Adw.ApplicationWindow):
 
         self._ctrl = Wg14eController()
         self._state = MouseState()
+        self._baseline_state: Optional[MouseState] = None
         self._updating_ui = False
         self._dpi_debounce_id: Optional[int] = None
         self._debounce_slider_timer: Optional[int] = None
 
-        self._stage_buttons: List[Gtk.Button] = []
+        self._stage_rows: List[tuple[Gtk.Button, Gtk.Label]] = []
+        self._last_css_signature: Optional[tuple] = None
         self._swatch_buttons: List[tuple[str, Gtk.Button]] = []
         self._rate_buttons: dict[int, Gtk.Button] = {}
         self._lod_buttons: dict[int, Gtk.Button] = {}
@@ -215,16 +230,49 @@ class FantechMouseWindow(Adw.ApplicationWindow):
         root.set_hexpand(True)
         root.set_vexpand(True)
 
-        # Left Inspector Pane
+        # Left Inspector Pane (scrollable body + pinned Jakob's Law action footer)
+        inspector_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        inspector_col.set_size_request(365, -1)
+        inspector_col.add_css_class("inspector-pane")
+
         inspector_scroll = Gtk.ScrolledWindow()
         inspector_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        inspector_scroll.set_size_request(365, -1)
-        inspector_scroll.add_css_class("inspector-pane")
+        inspector_scroll.set_vexpand(True)
 
         self._mode_stack.add_titled(self._build_dpi_tab(), "dpi", "DPI & Stages")
         self._mode_stack.add_titled(self._build_perf_tab(), "perf", "Performance")
         inspector_scroll.set_child(self._mode_stack)
-        root.append(inspector_scroll)
+        inspector_col.append(inspector_scroll)
+
+        # Sticky Footer: Revert + Reset Defaults (Jakob's Law)
+        footer_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        footer_bar.add_css_class("inspector-footer")
+
+        status_row = Gtk.Box(spacing=6)
+        self._dirty_badge = Gtk.Label(label="● Modified")
+        self._dirty_badge.add_css_class("dirty-badge")
+        self._dirty_badge.set_visible(False)
+        status_row.append(self._dirty_badge)
+        footer_bar.append(status_row)
+
+        action_row = Gtk.Box(spacing=8)
+        action_row.set_homogeneous(True)
+
+        self._revert_btn = Gtk.Button(label="Revert")
+        self._revert_btn.set_tooltip_text("Undo changes made since last hardware sync")
+        self._revert_btn.set_sensitive(False)
+        self._revert_btn.connect("clicked", self._on_revert_clicked)
+
+        self._reset_btn = Gtk.Button(label="Reset Defaults")
+        self._reset_btn.set_tooltip_text("Restore Fantech WG14E factory default settings")
+        self._reset_btn.connect("clicked", lambda *_: self._on_factory_reset_clicked(None, None))
+
+        action_row.append(self._revert_btn)
+        action_row.append(self._reset_btn)
+        footer_bar.append(action_row)
+        inspector_col.append(footer_bar)
+
+        root.append(inspector_col)
 
         # Right Stage Canvas
         stage_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -515,6 +563,7 @@ class FantechMouseWindow(Adw.ApplicationWindow):
                 return
             assert isinstance(res, MouseState)
             self._state = res
+            self._baseline_state = res.clone()
             self._sync_ui_from_state()
             if show_toast:
                 if res.connected:
@@ -523,6 +572,29 @@ class FantechMouseWindow(Adw.ApplicationWindow):
                     self._toast("Mouse not detected (plug in 2.4GHz dongle or USB cable)")
 
         self._run_async(self._ctrl.read_state, done)
+
+    def _update_dirty_controls(self) -> None:
+        is_dirty = (
+            self._baseline_state is not None
+            and self._state.settings_signature() != self._baseline_state.settings_signature()
+        )
+        self._revert_btn.set_sensitive(is_dirty)
+        self._dirty_badge.set_visible(is_dirty)
+
+    def _on_revert_clicked(self, _btn: Gtk.Button) -> None:
+        if self._baseline_state is None:
+            return
+        restored = self._baseline_state.clone()
+        self._state = restored
+        self._sync_ui_from_state()
+
+        def done(res: object) -> None:
+            if isinstance(res, Exception) or not res:
+                self._toast("Failed to revert settings on mouse")
+            else:
+                self._toast("Reverted to previous hardware settings")
+
+        self._run_async(lambda: self._ctrl.apply_state(restored), done)
 
     def _sync_ui_from_state(self) -> None:
         self._updating_ui = True
@@ -550,49 +622,61 @@ class FantechMouseWindow(Adw.ApplicationWindow):
                 if hex_col == cur_hex:
                     btn.add_css_class("active-swatch")
 
-            # Update dynamic CSS for palette swatches and stage indicator dots
-            css_rules = [
-                f".swatch-c-{i} {{ background-color: {hex_col}; }}"
-                for i, (hex_col, _name) in enumerate(STAGE_COLOR_PALETTE)
-            ]
-            for idx, stage in enumerate(st.dpi_stages):
-                css_rules.append(
-                    f".stage-dot-{idx} {{ background-color: {stage.color_hex}; border-radius: 999px; }}"
-                )
-            self._dynamic_css.load_from_string("\n".join(css_rules))
+            # Update dynamic CSS only when stage colors actually change
+            css_sig = tuple(s.color_hex.upper() for s in st.dpi_stages)
+            if css_sig != self._last_css_signature:
+                css_rules = [
+                    f".swatch-c-{i} {{ background-color: {hex_col}; }}"
+                    for i, (hex_col, _name) in enumerate(STAGE_COLOR_PALETTE)
+                ]
+                for idx, stage in enumerate(st.dpi_stages):
+                    css_rules.append(
+                        f".stage-dot-{idx} {{ background-color: {stage.color_hex}; border-radius: 999px; }}"
+                    )
+                self._dynamic_css.load_from_string("\n".join(css_rules))
+                self._last_css_signature = css_sig
 
-            # Rebuild stage rows
-            child = self._stages_list_box.get_first_child()
-            while child is not None:
-                nxt = child.get_next_sibling()
-                self._stages_list_box.remove(child)
-                child = nxt
+            # Rebuild stage rows only if stage count changed; otherwise update in-place
+            if len(self._stage_rows) != len(st.dpi_stages):
+                child = self._stages_list_box.get_first_child()
+                while child is not None:
+                    nxt = child.get_next_sibling()
+                    self._stages_list_box.remove(child)
+                    child = nxt
+                self._stage_rows = []
 
-            for idx, stage in enumerate(st.dpi_stages):
-                btn = Gtk.Button()
-                btn.add_css_class("stage-row-btn")
+                for idx, stage in enumerate(st.dpi_stages):
+                    btn = Gtk.Button()
+                    btn.add_css_class("stage-row-btn")
+
+                    row = Gtk.Box(spacing=10)
+                    dot = Gtk.Box()
+                    dot.set_size_request(14, 14)
+                    dot.set_valign(Gtk.Align.CENTER)
+                    dot.add_css_class(f"stage-dot-{idx}")
+
+                    title = Gtk.Label(label=f"Stage {idx + 1}")
+                    title.set_xalign(0)
+                    title.set_hexpand(True)
+
+                    val = Gtk.Label(label=f"{stage.x:,} DPI")
+                    val.add_css_class("mono-chip")
+
+                    row.append(dot)
+                    row.append(title)
+                    row.append(val)
+                    btn.set_child(row)
+                    btn.connect("clicked", lambda _b, i=idx: self._on_stage_selected(i))
+                    self._stages_list_box.append(btn)
+                    self._stage_rows.append((btn, val))
+
+            for idx, (btn, val_lbl) in enumerate(self._stage_rows):
+                stage = st.dpi_stages[idx]
+                val_lbl.set_label(f"{stage.x:,} DPI")
                 if idx == st.current_dpi_index:
                     btn.add_css_class("active-stage")
-
-                row = Gtk.Box(spacing=10)
-                dot = Gtk.Box()
-                dot.set_size_request(14, 14)
-                dot.set_valign(Gtk.Align.CENTER)
-                dot.add_css_class(f"stage-dot-{idx}")
-
-                title = Gtk.Label(label=f"Stage {idx + 1}")
-                title.set_xalign(0)
-                title.set_hexpand(True)
-
-                val = Gtk.Label(label=f"{stage.x:,} DPI")
-                val.add_css_class("mono-chip")
-
-                row.append(dot)
-                row.append(title)
-                row.append(val)
-                btn.set_child(row)
-                btn.connect("clicked", lambda _b, i=idx: self._on_stage_selected(i))
-                self._stages_list_box.append(btn)
+                else:
+                    btn.remove_css_class("active-stage")
 
             # Polling rate buttons
             for hz, btn in self._rate_buttons.items():
@@ -636,6 +720,7 @@ class FantechMouseWindow(Adw.ApplicationWindow):
                 polling_rate=st.polling_rate,
                 led_hex=active.color_hex,
             )
+            self._update_dirty_controls()
         finally:
             self._updating_ui = False
 
@@ -765,6 +850,7 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             return
         val = row.get_active()
         self._state.motion_sync = val
+        self._update_dirty_controls()
         self._run_async(lambda: self._ctrl.set_motion_sync(val))
 
     def _on_angle_snap_toggled(self, row: Adw.SwitchRow, _param: object) -> None:
@@ -772,6 +858,7 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             return
         val = row.get_active()
         self._state.angle_snapping = val
+        self._update_dirty_controls()
         self._run_async(lambda: self._ctrl.set_angle_snapping(val))
 
     def _on_ripple_toggled(self, row: Adw.SwitchRow, _param: object) -> None:
@@ -779,6 +866,7 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             return
         val = row.get_active()
         self._state.ripple_control = val
+        self._update_dirty_controls()
         self._run_async(lambda: self._ctrl.set_ripple_control(val))
 
     def _on_sleep_24g_changed(self, row: Adw.ComboRow, _param: object) -> None:
@@ -786,6 +874,7 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             return
         sec = SLEEP_PRESETS_SEC[row.get_selected()]
         self._state.sleep_24g_sec = sec
+        self._update_dirty_controls()
         self._run_async(lambda: self._ctrl.set_sleep_24g(sec))
 
     def _on_sleep_bt_changed(self, row: Adw.ComboRow, _param: object) -> None:
@@ -793,12 +882,15 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             return
         sec = SLEEP_PRESETS_SEC[row.get_selected()]
         self._state.sleep_bt_sec = sec
+        self._update_dirty_controls()
         self._run_async(lambda: self._ctrl.set_sleep_bt(sec))
 
     def _on_open_web_driver(self, _action: Gio.SimpleAction, _param: object) -> None:
         Gtk.UriLauncher.new("https://qmk.top/").launch(self, None, None)
 
-    def _on_factory_reset_clicked(self, _action: Gio.SimpleAction, _param: object) -> None:
+    def _on_factory_reset_clicked(
+        self, _action: Optional[Gio.SimpleAction], _param: Optional[object]
+    ) -> None:
         dialog = Adw.AlertDialog(
             heading="Factory Reset Fantech WG14E?",
             body="This restores all onboard DPI stages, polling rate, and sensor settings to factory defaults.",

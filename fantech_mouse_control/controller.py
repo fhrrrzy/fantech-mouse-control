@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import os
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,6 +136,45 @@ class MouseState:
             return DpiStage(800, 800, "#00FF00")
         idx = max(0, min(self.current_dpi_index, len(self.dpi_stages) - 1))
         return self.dpi_stages[idx]
+
+    def clone(self) -> "MouseState":
+        return MouseState(
+            connected=self.connected,
+            hidraw_path=self.hidraw_path,
+            device_name=self.device_name,
+            device_id=self.device_id,
+            fw_version=self.fw_version,
+            current_profile=self.current_profile,
+            current_dpi_index=self.current_dpi_index,
+            dpi_stages=[
+                DpiStage(x=s.x, y=s.y, color_hex=s.color_hex) for s in self.dpi_stages
+            ],
+            polling_rate=self.polling_rate,
+            debounce_ms=self.debounce_ms,
+            lod_mm=self.lod_mm,
+            angle_snapping=self.angle_snapping,
+            ripple_control=self.ripple_control,
+            motion_sync=self.motion_sync,
+            sleep_24g_sec=self.sleep_24g_sec,
+            sleep_bt_sec=self.sleep_bt_sec,
+            battery_percent=self.battery_percent,
+            battery_source=self.battery_source,
+        )
+
+    def settings_signature(self) -> tuple:
+        """Comparable tuple of all user-editable mouse settings."""
+        return (
+            self.current_dpi_index,
+            tuple((s.x, s.y, s.color_hex.upper()) for s in self.dpi_stages),
+            self.polling_rate,
+            self.debounce_ms,
+            self.lod_mm,
+            self.angle_snapping,
+            self.ripple_control,
+            self.motion_sync,
+            self.sleep_24g_sec,
+            self.sleep_bt_sec,
+        )
 
 
 def find_wg14e_hidraw() -> Optional[str]:
@@ -273,6 +313,7 @@ class Wg14eController:
 
     def __init__(self, hidraw_path: Optional[str] = None):
         self._hidraw_path = hidraw_path
+        self._io_lock = threading.Lock()
 
     def _resolve_path(self) -> Optional[str]:
         if self._hidraw_path and os.path.exists(self._hidraw_path):
@@ -293,70 +334,85 @@ class Wg14eController:
         return bytes(buf[1:])
 
     def query(self, cmd: List[int], delay: float = 0.045) -> Optional[bytes]:
-        path = self._resolve_path()
-        if not path:
-            return None
-        fd = os.open(path, os.O_RDWR)
-        try:
-            self._send_feature(fd, encode_bit7(cmd))
-            time.sleep(delay)
-            return self._get_feature(fd)
-        finally:
-            os.close(fd)
+        with self._io_lock:
+            path = self._resolve_path()
+            if not path:
+                return None
+            fd = os.open(path, os.O_RDWR)
+            try:
+                self._send_feature(fd, encode_bit7(cmd))
+                time.sleep(delay)
+                return self._get_feature(fd)
+            finally:
+                os.close(fd)
 
     def send_command(self, payload: bytes, delay: float = 0.06) -> bool:
-        path = self._resolve_path()
-        if not path:
-            return False
-        fd = os.open(path, os.O_RDWR)
-        try:
-            self._send_feature(fd, payload)
-            time.sleep(delay)
-            return True
-        finally:
-            os.close(fd)
+        with self._io_lock:
+            path = self._resolve_path()
+            if not path:
+                return False
+            fd = os.open(path, os.O_RDWR)
+            try:
+                self._send_feature(fd, payload)
+                time.sleep(delay)
+                return True
+            finally:
+                os.close(fd)
 
     def read_state(self) -> MouseState:
         state = MouseState()
-        path = self._resolve_path()
-
         bt_bat = read_bt_battery_upower()
         if bt_bat is not None:
             state.battery_percent = bt_bat
             state.battery_source = "Bluetooth (UPower)"
 
-        if not path:
-            state.connected = False
-            return state
+        with self._io_lock:
+            path = self._resolve_path()
+            if not path:
+                state.connected = False
+                return state
 
-        state.hidraw_path = path
-        fd = os.open(path, os.O_RDWR)
-        try:
-            # 1. Firmware version & device ID
-            self._send_feature(fd, encode_bit7([CMD_GET_VERSION_ID]))
-            time.sleep(0.045)
-            r_ver = self._get_feature(fd)
-            dev_id, fw = parse_version_id(r_ver)
-            state.device_id = dev_id
-            state.fw_version = fw
+            state.hidraw_path = path
+            fd = os.open(path, os.O_RDWR)
+            try:
+                # 1. Firmware version & device ID
+                self._send_feature(fd, encode_bit7([CMD_GET_VERSION_ID]))
+                time.sleep(0.045)
+                r_ver = self._get_feature(fd)
+                dev_id, fw = parse_version_id(r_ver)
+                state.device_id = dev_id
+                state.fw_version = fw
 
-            # 2. All core parameters
-            self._send_feature(fd, encode_bit7([CMD_GET_ALL_PARAMS]))
-            time.sleep(0.045)
-            r_all = self._get_feature(fd)
-            parse_all_params(r_all, state)
+                # 2. All core parameters
+                self._send_feature(fd, encode_bit7([CMD_GET_ALL_PARAMS]))
+                time.sleep(0.045)
+                r_all = self._get_feature(fd)
+                parse_all_params(r_all, state)
 
-            # 3. DPI stages & colors
-            self._send_feature(fd, encode_bit7([CMD_GET_DPI, state.current_profile]))
-            time.sleep(0.045)
-            r_dpi = self._get_feature(fd)
-            parse_dpi_response(r_dpi, state)
+                # 3. DPI stages & colors
+                self._send_feature(fd, encode_bit7([CMD_GET_DPI, state.current_profile]))
+                time.sleep(0.045)
+                r_dpi = self._get_feature(fd)
+                parse_dpi_response(r_dpi, state)
 
-            state.connected = True
-        finally:
-            os.close(fd)
+                state.connected = True
+            finally:
+                os.close(fd)
 
         return state
+
+    def apply_state(self, state: MouseState) -> bool:
+        """Write all editable settings from a MouseState snapshot back to hardware."""
+        ok = self.set_dpi(state)
+        ok = self.set_polling_rate(state.polling_rate) and ok
+        ok = self.set_debounce(state.debounce_ms) and ok
+        ok = self.set_lod(state.lod_mm) and ok
+        ok = self.set_angle_snapping(state.angle_snapping) and ok
+        ok = self.set_ripple_control(state.ripple_control) and ok
+        ok = self.set_motion_sync(state.motion_sync) and ok
+        ok = self.set_sleep_24g(state.sleep_24g_sec) and ok
+        ok = self.set_sleep_bt(state.sleep_bt_sec) and ok
+        return ok
 
     def set_dpi(self, state: MouseState) -> bool:
         pkt = build_set_dpi_packet(
