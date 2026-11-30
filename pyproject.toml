@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fantech-mouse-control"
-version = "2.0.0"
+version = "2.1.0"
 description = "Modern native GTK4 + Libadwaita studio app for the Fantech YARI E (WG14E) gaming mouse on Linux"
 readme = "README.md"
 license = { text = "MIT" }

@@ -814,7 +814,8 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             self._status_dot.remove_css_class("status-dot-off")
             if st.connected:
                 self._status_dot.add_css_class("status-dot-on")
-                mode_tag = "2.4G" if st.connection_mode == "2.4g" else "Wired"
+                mode_labels = {"2.4g": "2.4G", "wired": "Wired", "bt": "Bluetooth"}
+                mode_tag = mode_labels.get(st.connection_mode, "Connected")
                 self._device_lbl.set_label(f"WG14E · {mode_tag} · {st.fw_version}")
             else:
                 self._status_dot.add_css_class("status-dot-off")

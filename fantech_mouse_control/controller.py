@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import select
 import subprocess
 import threading
 import time
@@ -18,15 +19,22 @@ from typing import List, Optional, Tuple
 VENDOR_ID = 0x3151
 PRODUCT_ID_WIRED = 0x5043
 PRODUCT_ID_DONGLE = 0x5045
+PRODUCT_ID_BT = 0x503C
 PRODUCT_ID = PRODUCT_ID_WIRED  # Backwards compatibility alias
 
 VENDOR_HEX = "00003151"
 PRODUCT_HEX_WIRED = "00005043"
 PRODUCT_HEX_DONGLE = "00005045"
+PRODUCT_HEX_BT = "0000503C"
 SUPPORTED_PRODUCT_HEX = {
     PRODUCT_HEX_WIRED: "wired",
     PRODUCT_HEX_DONGLE: "2.4g",
+    PRODUCT_HEX_BT: "bt",
 }
+
+# Bluetooth 5.0 (BLE HOGP) transport framing (Report ID 0x06, prefix 0x55)
+BT_REPORT_ID = 0x06
+BT_PREFIX_DATA = 0x55
 
 # 2.4GHz Dongle raw transport opcodes
 DONGLE_CMD_SELECT_DEV = 0xF6  # [0xF6, 0x05] = mouse, [0xF6, 0x0A] = keyboard
@@ -384,6 +392,8 @@ def find_wg14e_device() -> Tuple[Optional[str], str]:
             continue
 
         dev_path = f"/dev/{entry.name}"
+        if matched_mode == "bt":
+            return dev_path, "bt"
         desc_path = entry / "device" / "report_descriptor"
         try:
             desc = desc_path.read_bytes()
@@ -591,7 +601,38 @@ class Wg14eController:
             time.sleep(0.03)
         return None
 
+    def _bt_drain(self, fd: int) -> None:
+        while select.select([fd], [], [], 0.0)[0]:
+            try:
+                os.read(fd, 128)
+            except BlockingIOError:
+                break
+
+    def _bt_write(self, fd: int, payload: bytes) -> None:
+        pkt = bytes([BT_REPORT_ID, BT_PREFIX_DATA]) + payload[:REPORT_LEN]
+        os.write(fd, pkt)
+
+    def _bt_exchange(self, fd: int, payload: bytes, timeout: float = 0.65) -> Optional[bytes]:
+        self._bt_drain(fd)
+        self._bt_write(fd, payload)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rem = max(0.01, deadline - time.monotonic())
+            if select.select([fd], [], [], rem)[0]:
+                try:
+                    data = os.read(fd, 128)
+                except BlockingIOError:
+                    continue
+                if len(data) >= 3 and data[0] == BT_REPORT_ID and data[1] == BT_PREFIX_DATA:
+                    resp = bytearray(REPORT_LEN)
+                    body = data[2 : 2 + REPORT_LEN]
+                    resp[: len(body)] = body
+                    return bytes(resp)
+        return None
+
     def _exchange_fd(self, fd: int, mode: str, payload: bytes, delay: float = 0.045) -> Optional[bytes]:
+        if mode == "bt":
+            return self._bt_exchange(fd, payload)
         if mode == "2.4g":
             if not self._dongle_wait_can_send(fd):
                 return None
@@ -603,6 +644,11 @@ class Wg14eController:
         return self._get_feature(fd)
 
     def _send_only_fd(self, fd: int, mode: str, payload: bytes, delay: float = 0.06) -> bool:
+        if mode == "bt":
+            self._bt_drain(fd)
+            self._bt_write(fd, payload)
+            time.sleep(max(delay, 0.07))
+            return True
         if mode == "2.4g":
             self._dongle_select_mouse(fd)
             if not self._dongle_wait_can_send(fd):
@@ -619,7 +665,8 @@ class Wg14eController:
             path, mode = self._resolve_device()
             if not path:
                 return None
-            fd = os.open(path, os.O_RDWR)
+            flags = os.O_RDWR | (os.O_NONBLOCK if mode == "bt" else 0)
+            fd = os.open(path, flags)
             try:
                 if mode == "2.4g":
                     self._dongle_select_mouse(fd)
@@ -632,7 +679,8 @@ class Wg14eController:
             path, mode = self._resolve_device()
             if not path:
                 return False
-            fd = os.open(path, os.O_RDWR)
+            flags = os.O_RDWR | (os.O_NONBLOCK if mode == "bt" else 0)
+            fd = os.open(path, flags)
             try:
                 return self._send_only_fd(fd, mode, payload, delay=delay)
             finally:
@@ -643,7 +691,7 @@ class Wg14eController:
         bt_bat = read_bt_battery_upower()
         if bt_bat is not None:
             state.battery_percent = bt_bat
-            state.battery_source = "Bluetooth (UPower)"
+            state.battery_source = "Bluetooth"
 
         with self._io_lock:
             path, mode = self._resolve_device()
@@ -654,7 +702,8 @@ class Wg14eController:
 
             state.hidraw_path = path
             state.connection_mode = mode
-            fd = os.open(path, os.O_RDWR)
+            flags = os.O_RDWR | (os.O_NONBLOCK if mode == "bt" else 0)
+            fd = os.open(path, flags)
             try:
                 if mode == "2.4g":
                     self._dongle_select_mouse(fd)
@@ -665,9 +714,12 @@ class Wg14eController:
                     if not mouse_online:
                         state.connected = False
                         return state
-                else:
+                elif mode == "wired":
                     if state.battery_percent is None:
                         state.battery_source = "USB-C Wired"
+                elif mode == "bt":
+                    if state.battery_percent is None:
+                        state.battery_source = "Bluetooth"
 
                 # 1. Firmware version & device ID
                 r_ver = self._exchange_fd(fd, mode, encode_bit7([CMD_GET_VERSION_ID]))

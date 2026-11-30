@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.0] - 2026-11-30
+
+### Added
+- **Full Tri-Mode Support — Bluetooth 5.0 (`3151:503C`):** Added BLE HOGP HID transport (Report ID `0x06`, prefix `0x55`) so DPI, Buttons, Macros, Polling Rate, Debounce, Sensor Tuning, and Sleep Timeouts all work over Bluetooth 5.0 alongside 2.4GHz Dongle (`3151:5045`) and USB-C Wired (`3151:5043`).
+- Live Bluetooth battery percentage via UPower + udev rule for `0005:3151:503C.*` in `install.sh`.
+
 ## [2.0.0] - 2026-11-30
 
 ### Added
