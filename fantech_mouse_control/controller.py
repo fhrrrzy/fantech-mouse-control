@@ -1,0 +1,399 @@
+"""Native Linux hidraw controller for Fantech YARI E (WG14E, USB 3151:5043).
+
+Implements the RongYuan RY6601 HID Feature Report protocol (64-byte packets on
+vendor-defined interface 2, usage page 0xFFFF, usage 0x02) with Bit7 checksums.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+VENDOR_ID = 0x3151
+PRODUCT_ID = 0x5043
+VENDOR_HEX = "00003151"
+PRODUCT_HEX = "00005043"
+
+REPORT_LEN = 64
+MAX_DPI_STAGES = 6
+MIN_DPI = 50
+MAX_DPI = 12000
+DPI_STEP = 50
+
+POLLING_RATES = [125, 250, 500, 1000]
+RATE_TO_CODE = {1000: 1, 500: 2, 250: 4, 125: 8}
+CODE_TO_RATE = {1: 1000, 2: 500, 4: 250, 8: 125}
+
+SLEEP_PRESETS_SEC = [60, 180, 300, 600, 900, 1800]
+
+STAGE_COLOR_PALETTE = [
+    ("#FF2A2A", "Red"),
+    ("#00E676", "Green"),
+    ("#2979FF", "Blue"),
+    ("#FFD600", "Yellow"),
+    ("#B347FF", "Purple"),
+    ("#00E5FF", "Cyan"),
+    ("#FF6D00", "Orange"),
+    ("#FFFFFF", "White"),
+]
+
+# RongYuan RY6601 Feature Report Opcodes
+CMD_SET_PROFILE = 0x02
+CMD_SET_DEBOUNCE = 0x04
+CMD_SET_SCROLL_UP = 0x05
+CMD_SET_SLEEP_24G = 0x06
+CMD_SET_SLEEP_BT = 0x07
+CMD_SET_REPORT_RATE = 0x08
+CMD_SET_RESET = 0x0E
+CMD_SET_DPI = 0x10
+CMD_SET_LOD = 0x11
+CMD_SET_ANGLE_SNAP = 0x12
+CMD_SET_RIPPLE = 0x13
+CMD_SET_MOTION_SYNC = 0x14
+
+CMD_GET_VERSION_ID = 0x8F
+CMD_GET_DPI = 0x90
+CMD_GET_ALL_PARAMS = 0x9F
+
+
+def _hidiocsfeature(length: int) -> int:
+    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x06
+
+
+def _hidiocgfeature(length: int) -> int:
+    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x07
+
+
+def encode_bit7(payload: bytes | List[int]) -> bytes:
+    """Pad payload to 64 bytes and compute the RongYuan Bit7 checksum at byte 7."""
+    buf = bytearray(REPORT_LEN)
+    n = min(len(payload), REPORT_LEN)
+    buf[:n] = payload[:n]
+    buf[7] = (255 - (sum(buf[:7]) & 0xFF)) & 0xFF
+    return bytes(buf)
+
+
+def hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
+    h = hex_color.strip().lstrip("#")
+    if len(h) != 6:
+        return (0, 229, 255)
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def rgb_to_hex(r: int, g: int, b: int) -> str:
+    return f"#{r & 0xFF:02X}{g & 0xFF:02X}{b & 0xFF:02X}"
+
+
+@dataclass
+class DpiStage:
+    x: int
+    y: int
+    color_hex: str = "#00E5FF"
+
+    @property
+    def rgb(self) -> Tuple[int, int, int]:
+        return hex_to_rgb(self.color_hex)
+
+
+@dataclass
+class MouseState:
+    connected: bool = False
+    hidraw_path: str = ""
+    device_name: str = "Fantech YARI E WG14E"
+    device_id: int = 0
+    fw_version: str = "—"
+    current_profile: int = 0
+    current_dpi_index: int = 1
+    dpi_stages: List[DpiStage] = field(
+        default_factory=lambda: [
+            DpiStage(400, 400, "#FF0000"),
+            DpiStage(800, 800, "#00FF00"),
+            DpiStage(1200, 1200, "#0000FF"),
+            DpiStage(1600, 1600, "#FFFF00"),
+            DpiStage(3200, 3200, "#00FFFF"),
+        ]
+    )
+    polling_rate: int = 1000
+    debounce_ms: int = 3
+    lod_mm: int = 1
+    angle_snapping: bool = False
+    ripple_control: bool = False
+    motion_sync: bool = True
+    sleep_24g_sec: int = 600
+    sleep_bt_sec: int = 600
+    battery_percent: Optional[int] = None
+    battery_source: str = "2.4G / USB (LED Indicator)"
+
+    @property
+    def active_stage(self) -> DpiStage:
+        if not self.dpi_stages:
+            return DpiStage(800, 800, "#00FF00")
+        idx = max(0, min(self.current_dpi_index, len(self.dpi_stages) - 1))
+        return self.dpi_stages[idx]
+
+
+def find_wg14e_hidraw() -> Optional[str]:
+    """Locate the vendor-defined HID feature interface (input2 / usage page 0xFFFF usage 0x02)."""
+    hidraw_root = Path("/sys/class/hidraw")
+    if not hidraw_root.exists():
+        return None
+
+    fallback: Optional[str] = None
+    for entry in sorted(hidraw_root.iterdir()):
+        uevent_path = entry / "device" / "uevent"
+        if not uevent_path.exists():
+            continue
+        try:
+            uevent = uevent_path.read_text(errors="ignore")
+        except OSError:
+            continue
+        if f"{VENDOR_HEX}:{PRODUCT_HEX}" not in uevent.upper():
+            continue
+
+        dev_path = f"/dev/{entry.name}"
+        desc_path = entry / "device" / "report_descriptor"
+        try:
+            desc = desc_path.read_bytes()
+            # Vendor page 0xFFFF (06 ff ff) + Usage 0x02 (09 02) + Feature report (b1 02)
+            if b"\x06\xff\xff\x09\x02" in desc:
+                return dev_path
+        except OSError:
+            pass
+
+        if "input2" in uevent:
+            return dev_path
+        fallback = dev_path
+
+    return fallback
+
+
+def read_bt_battery_upower() -> Optional[int]:
+    """Check UPower for a Bluetooth-connected Fantech YARI E battery percentage."""
+    try:
+        out = subprocess.check_output(
+            ["upower", "-e"], text=True, stderr=subprocess.DEVNULL, timeout=2
+        )
+    except Exception:
+        return None
+
+    for line in out.splitlines():
+        path = line.strip()
+        if not path or "mouse" not in path.lower():
+            continue
+        try:
+            info = subprocess.check_output(
+                ["upower", "-i", path], text=True, stderr=subprocess.DEVNULL, timeout=2
+            )
+        except Exception:
+            continue
+        if "fantech" in info.lower() or "yari" in info.lower() or "wg14" in info.lower():
+            for row in info.splitlines():
+                if "percentage:" in row.lower():
+                    val = row.split(":", 1)[1].strip().rstrip("%")
+                    try:
+                        return int(float(val))
+                    except ValueError:
+                        pass
+    return None
+
+
+def parse_version_id(resp: bytes) -> Tuple[int, str]:
+    if len(resp) < 7 or resp[0] != CMD_GET_VERSION_ID:
+        return 0, "—"
+    dev_id = int.from_bytes(resp[1:5], "little")
+    fw_minor = resp[5]
+    fw_major = resp[6]
+    return dev_id, f"v{fw_major}.{fw_minor:02d}"
+
+
+def parse_all_params(resp: bytes, state: MouseState) -> None:
+    if len(resp) < 28 or resp[0] != CMD_GET_ALL_PARAMS:
+        return
+    state.current_profile = resp[8]
+    state.debounce_ms = resp[9]
+    state.sleep_24g_sec = resp[11] | (resp[12] << 8)
+    state.sleep_bt_sec = resp[13] | (resp[14] << 8)
+    state.polling_rate = CODE_TO_RATE.get(resp[15], 1000)
+    state.lod_mm = 2 if resp[16] >= 2 else 1
+    state.angle_snapping = resp[17] == 1
+    state.ripple_control = resp[18] == 1
+    state.motion_sync = resp[19] == 1
+
+
+def parse_dpi_response(resp: bytes, state: MouseState) -> None:
+    if len(resp) < 64 or resp[0] != CMD_GET_DPI:
+        return
+    count = max(1, min(resp[3], 8))
+    cur_idx = resp[2] if resp[2] < count else 0
+    stages: List[DpiStage] = []
+    for i in range(count):
+        x = resp[8 + i * 2] | (resp[9 + i * 2] << 8)
+        y = resp[24 + i * 2] | (resp[25 + i * 2] << 8)
+        r = resp[40 + i * 3]
+        g = resp[41 + i * 3]
+        b = resp[42 + i * 3]
+        if x < MIN_DPI:
+            x = 800
+        if y < MIN_DPI:
+            y = x
+        stages.append(DpiStage(x=x, y=y, color_hex=rgb_to_hex(r, g, b)))
+    state.current_dpi_index = cur_idx
+    state.dpi_stages = stages
+
+
+def build_set_dpi_packet(profile: int, active_idx: int, stages: List[DpiStage]) -> bytes:
+    buf = bytearray(REPORT_LEN)
+    buf[0] = CMD_SET_DPI
+    buf[1] = profile & 0x07
+    count = max(1, min(len(stages), 8))
+    buf[2] = max(0, min(active_idx, count - 1))
+    buf[3] = count
+    for i in range(count):
+        st = stages[i]
+        x = max(MIN_DPI, min(int(st.x), MAX_DPI))
+        y = max(MIN_DPI, min(int(st.y), MAX_DPI))
+        buf[8 + i * 2] = x & 0xFF
+        buf[9 + i * 2] = (x >> 8) & 0xFF
+        buf[24 + i * 2] = y & 0xFF
+        buf[25 + i * 2] = (y >> 8) & 0xFF
+        r, g, b = st.rgb
+        buf[40 + i * 3] = r
+        buf[41 + i * 3] = g
+        buf[42 + i * 3] = b
+    return encode_bit7(buf)
+
+
+class Wg14eController:
+    """Thread-safe HID feature report client for Fantech YARI E (WG14E)."""
+
+    def __init__(self, hidraw_path: Optional[str] = None):
+        self._hidraw_path = hidraw_path
+
+    def _resolve_path(self) -> Optional[str]:
+        if self._hidraw_path and os.path.exists(self._hidraw_path):
+            return self._hidraw_path
+        self._hidraw_path = find_wg14e_hidraw()
+        return self._hidraw_path
+
+    def _send_feature(self, fd: int, payload: bytes) -> None:
+        buf = bytearray(REPORT_LEN + 1)
+        buf[0] = 0x00  # Report ID 0
+        buf[1 : 1 + len(payload)] = payload[:REPORT_LEN]
+        fcntl.ioctl(fd, _hidiocsfeature(REPORT_LEN + 1), buf)
+
+    def _get_feature(self, fd: int) -> bytes:
+        buf = bytearray(REPORT_LEN + 1)
+        buf[0] = 0x00
+        fcntl.ioctl(fd, _hidiocgfeature(REPORT_LEN + 1), buf)
+        return bytes(buf[1:])
+
+    def query(self, cmd: List[int], delay: float = 0.045) -> Optional[bytes]:
+        path = self._resolve_path()
+        if not path:
+            return None
+        fd = os.open(path, os.O_RDWR)
+        try:
+            self._send_feature(fd, encode_bit7(cmd))
+            time.sleep(delay)
+            return self._get_feature(fd)
+        finally:
+            os.close(fd)
+
+    def send_command(self, payload: bytes, delay: float = 0.06) -> bool:
+        path = self._resolve_path()
+        if not path:
+            return False
+        fd = os.open(path, os.O_RDWR)
+        try:
+            self._send_feature(fd, payload)
+            time.sleep(delay)
+            return True
+        finally:
+            os.close(fd)
+
+    def read_state(self) -> MouseState:
+        state = MouseState()
+        path = self._resolve_path()
+
+        bt_bat = read_bt_battery_upower()
+        if bt_bat is not None:
+            state.battery_percent = bt_bat
+            state.battery_source = "Bluetooth (UPower)"
+
+        if not path:
+            state.connected = False
+            return state
+
+        state.hidraw_path = path
+        fd = os.open(path, os.O_RDWR)
+        try:
+            # 1. Firmware version & device ID
+            self._send_feature(fd, encode_bit7([CMD_GET_VERSION_ID]))
+            time.sleep(0.045)
+            r_ver = self._get_feature(fd)
+            dev_id, fw = parse_version_id(r_ver)
+            state.device_id = dev_id
+            state.fw_version = fw
+
+            # 2. All core parameters
+            self._send_feature(fd, encode_bit7([CMD_GET_ALL_PARAMS]))
+            time.sleep(0.045)
+            r_all = self._get_feature(fd)
+            parse_all_params(r_all, state)
+
+            # 3. DPI stages & colors
+            self._send_feature(fd, encode_bit7([CMD_GET_DPI, state.current_profile]))
+            time.sleep(0.045)
+            r_dpi = self._get_feature(fd)
+            parse_dpi_response(r_dpi, state)
+
+            state.connected = True
+        finally:
+            os.close(fd)
+
+        return state
+
+    def set_dpi(self, state: MouseState) -> bool:
+        pkt = build_set_dpi_packet(
+            state.current_profile, state.current_dpi_index, state.dpi_stages
+        )
+        return self.send_command(pkt, delay=0.07)
+
+    def set_polling_rate(self, hz: int) -> bool:
+        code = RATE_TO_CODE.get(hz)
+        if code is None:
+            return False
+        return self.send_command(encode_bit7([CMD_SET_REPORT_RATE, code]))
+
+    def set_debounce(self, ms: int) -> bool:
+        val = max(0, min(int(ms), 30))
+        return self.send_command(encode_bit7([CMD_SET_DEBOUNCE, val]))
+
+    def set_lod(self, lod_mm: int) -> bool:
+        val = 2 if lod_mm >= 2 else 1
+        return self.send_command(encode_bit7([CMD_SET_LOD, val]))
+
+    def set_angle_snapping(self, enabled: bool) -> bool:
+        return self.send_command(encode_bit7([CMD_SET_ANGLE_SNAP, 1 if enabled else 0]))
+
+    def set_ripple_control(self, enabled: bool) -> bool:
+        return self.send_command(encode_bit7([CMD_SET_RIPPLE, 1 if enabled else 0]))
+
+    def set_motion_sync(self, enabled: bool) -> bool:
+        return self.send_command(encode_bit7([CMD_SET_MOTION_SYNC, 1 if enabled else 0]))
+
+    def set_sleep_24g(self, seconds: int) -> bool:
+        sec = max(10, min(int(seconds), 3600))
+        return self.send_command(encode_bit7([CMD_SET_SLEEP_24G, sec & 0xFF, (sec >> 8) & 0xFF]))
+
+    def set_sleep_bt(self, seconds: int) -> bool:
+        sec = max(10, min(int(seconds), 3600))
+        return self.send_command(encode_bit7([CMD_SET_SLEEP_BT, sec & 0xFF, (sec >> 8) & 0xFF]))
+
+    def factory_reset(self) -> bool:
+        return self.send_command(encode_bit7([CMD_SET_RESET]), delay=0.35)

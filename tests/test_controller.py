@@ -1,0 +1,78 @@
+"""Unit tests for Fantech YARI E (WG14E) HID protocol encoding and decoding."""
+
+import unittest
+
+from fantech_mouse_control.controller import (
+    CMD_GET_ALL_PARAMS,
+    CMD_GET_DPI,
+    CMD_GET_VERSION_ID,
+    CMD_SET_DPI,
+    DpiStage,
+    MouseState,
+    build_set_dpi_packet,
+    encode_bit7,
+    parse_all_params,
+    parse_dpi_response,
+    parse_version_id,
+)
+
+
+class TestWg14eProtocol(unittest.TestCase):
+    def test_encode_bit7_checksum(self) -> None:
+        pkt = encode_bit7([0x8F])
+        self.assertEqual(len(pkt), 64)
+        self.assertEqual(pkt[0], 0x8F)
+        self.assertEqual(pkt[7], (255 - 0x8F) & 0xFF)
+
+    def test_parse_version_id_live_sample(self) -> None:
+        sample = bytes.fromhex("8f 4d 0c 00 00 02 01 06" + " 00" * 56)
+        dev_id, fw = parse_version_id(sample)
+        self.assertEqual(dev_id, 3149)
+        self.assertEqual(fw, "v1.02")
+
+    def test_parse_all_params_live_sample(self) -> None:
+        sample = bytes.fromhex(
+            "9f 00 00 00 00 00 00 60"
+            " 00 03 03 58 02 58 02 04"
+            " 01 01 01 01 04 01 01 01"
+            " 01 01 01 01 00 00 00 00"
+            + " 00" * 32
+        )
+        st = MouseState()
+        parse_all_params(sample, st)
+        self.assertEqual(st.current_profile, 0)
+        self.assertEqual(st.debounce_ms, 3)
+        self.assertEqual(st.sleep_24g_sec, 600)
+        self.assertEqual(st.sleep_bt_sec, 600)
+        self.assertEqual(st.polling_rate, 250)
+        self.assertEqual(st.lod_mm, 1)
+        self.assertTrue(st.angle_snapping)
+        self.assertTrue(st.ripple_control)
+        self.assertTrue(st.motion_sync)
+
+    def test_parse_and_build_dpi_roundtrip(self) -> None:
+        sample = bytes.fromhex(
+            "90 00 01 05 00 00 00 6f"
+            " 90 01 20 03 b0 04 40 06 80 0c 00 00 00 00 00 00"
+            " 90 01 20 03 b0 04 40 06 80 0c 00 00 00 00 00 00"
+            " ff 00 00 00 ff 00 00 00 ff ff ff 00 00 ff ff 00"
+            " 00 00 00 00 00 00 00 00"
+        )
+        st = MouseState()
+        parse_dpi_response(sample, st)
+        self.assertEqual(st.current_dpi_index, 1)
+        self.assertEqual([s.x for s in st.dpi_stages], [400, 800, 1200, 1600, 3200])
+        self.assertEqual(st.dpi_stages[0].color_hex, "#FF0000")
+        self.assertEqual(st.dpi_stages[1].color_hex, "#00FF00")
+
+        pkt = build_set_dpi_packet(0, 1, st.dpi_stages)
+        self.assertEqual(pkt[0], CMD_SET_DPI)
+        self.assertEqual(pkt[2], 1)
+        self.assertEqual(pkt[3], 5)
+        self.assertEqual(pkt[8] | (pkt[9] << 8), 400)
+        self.assertEqual(pkt[10] | (pkt[11] << 8), 800)
+        self.assertEqual(pkt[7], (255 - (sum(pkt[:7]) & 0xFF)) & 0xFF)
+
+
+if __name__ == "__main__":
+    unittest.main()

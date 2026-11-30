@@ -1,0 +1,90 @@
+<div align="center">
+
+# Fantech Mouse Studio
+
+**A modern native GTK 4 + Libadwaita studio app for the Fantech YARI E (WG14E) gaming mouse on Linux.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![GTK 4 + Libadwaita](https://img.shields.io/badge/UI-GTK4%20%2B%20Libadwaita-4A86CF?logo=gnome&logoColor=white)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
+[![CI](https://github.com/fhrrrzy/fantech-mouse-control/actions/workflows/ci.yml/badge.svg)](https://github.com/fhrrrzy/fantech-mouse-control/actions/workflows/ci.yml)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux-FCC624?logo=linux&logoColor=black)](#requirements)
+
+</div>
+
+---
+
+The **Fantech YARI E (WG14E)** wireless gaming mouse (`3151:5043`, PixArt PAW3311 sensor, RongYuan RY6601 controller) relies on a browser-based WebHID configurator (`qmk.top`) and is not yet supported by `libratbag` / `Piper`.
+
+**Fantech Mouse Studio** talks directly to the mouse over Linux `/dev/hidraw*` Feature Reports (zero Electron overhead, zero external Python dependencies) and provides a fast, native GNOME/Ubuntu desktop studio UI.
+
+## Screenshots
+
+### DPI & Onboard Stages
+![DPI & Stages Studio](docs/screenshots/studio-dpi.png)
+
+### Performance & PAW3311 Sensor Tuning
+![Performance & Sensor Studio](docs/screenshots/studio-performance.png)
+
+## Features
+
+- **Two-Pane Native Studio Layout:** Left inspector paired with a live top-down **Cairo Virtual WG14E Mouse** featuring a glowing DPI indicator LED, ambient color halo, and instant `− / + Stage` switching.
+- **Full Onboard DPI & LED Control:** Adjust DPI from `50` to `12,000 DPI` (50 DPI steps), switch active stages, and customize each stage's hardware LED color directly in onboard mouse memory.
+- **Performance & PAW3311 Sensor Tuning:**
+  - Polling Rate: `125 Hz`, `250 Hz`, `500 Hz`, `1000 Hz`
+  - Lift-Off Distance (LOD): `1 mm` / `2 mm`
+  - Click Debounce Time: `0–20 ms`
+  - Sensor Toggles: **Motion Sync**, **Angle Snapping**, **Ripple Control**
+  - Wireless Power Saving: Independent `2.4GHz` and `Bluetooth` sleep timeouts
+- **Battery Reporting:** Automatically reads live battery percentage via `UPower` when paired over Bluetooth 5.0; displays hardware LED indicator guidance when connected via 2.4GHz / USB.
+- **Lightweight & Native:** Built with GTK 4, Libadwaita, and Cairo — cached background rendering, animation pauses automatically when minimized, native Wayland & HiDPI support.
+
+## Hardware Compatibility
+
+Targets the RongYuan RY6601 HID Feature Report protocol (`3151:5043`, Usage Page `0xFFFF`, Usage `0x02`):
+
+| Mouse Model | USB VID:PID | DPI & LED | Polling / Debounce / LOD | Sensor Tuning |
+| :--- | :--- | :---: | :---: | :---: |
+| **Fantech YARI E (`WG14E`)** | `3151:5043` | Yes | Yes | Yes |
+
+> Have another Fantech or RongYuan (`3151:*`) mouse? Open a [Hardware Support issue](.github/ISSUE_TEMPLATE/hardware_support.md) with your `lsusb` and `hidraw` report descriptor!
+
+## Requirements
+
+- **Linux** (Ubuntu 22.04+ / Fedora / Arch with GTK 4 & Libadwaita)
+- **Python 3.10+** with PyGObject (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`, `python3-cairo`)
+
+On Ubuntu / Debian:
+```bash
+sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 python3-cairo
+```
+
+## Installation
+
+```bash
+git clone https://github.com/fhrrrzy/fantech-mouse-control.git
+cd fantech-mouse-control
+./install.sh
+```
+
+`install.sh` will:
+1. Install `/etc/udev/rules.d/70-fantech-wg14e.rules` (so your user can talk to `/dev/hidraw*` without `sudo`).
+2. Install the CLI launcher at `/usr/local/bin/fantech-mouse-gui`.
+3. Install the desktop entry **Fantech Mouse Studio** into Ubuntu Activities.
+
+Run it from your app launcher or via terminal:
+```bash
+fantech-mouse-gui
+```
+
+## Development & Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on adding new devices, protocol opcodes, or UI improvements.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
