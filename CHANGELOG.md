@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0] - 2026-11-30
+
+### Added
+- **2.4GHz StrikeSpeed Dongle Support (`3151:5045`):** Full read/write support over the RongYuan 2.4GHz wireless dongle (`0xF6` channel select, `0xF7` status poll, `0xFC` buffered reply) alongside USB-C Wired mode (`3151:5043`).
+- **Live 2.4GHz Battery Percentage:** Reads real-time mouse battery percentage (`0–100%`) directly from the 2.4GHz dongle (`0xF7` byte 2) and displays it in the studio footer.
+- Updated `install.sh` udev rules to cover both `3151:5043` (Wired) and `3151:5045` (2.4GHz Dongle).
+
 ## [1.1.0] - 2026-11-30
 
 ### Added

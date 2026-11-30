@@ -3,9 +3,10 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Ensure udev rule grants user access to Fantech YARI E WG14E HID interfaces
+# Ensure udev rule grants user access to Fantech YARI E WG14E (Wired 5043 + 2.4GHz Dongle 5045)
 sudo tee /etc/udev/rules.d/70-fantech-wg14e.rules > /dev/null << 'EOF'
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", ATTRS{idProduct}=="5043", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", ATTRS{idProduct}=="5045", MODE="0660", TAG+="uaccess"
 EOF
 sudo udevadm control --reload-rules
 sudo udevadm trigger --action=add --subsystem-match=hidraw

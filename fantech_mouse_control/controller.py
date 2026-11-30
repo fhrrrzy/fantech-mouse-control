@@ -16,9 +16,23 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 VENDOR_ID = 0x3151
-PRODUCT_ID = 0x5043
+PRODUCT_ID_WIRED = 0x5043
+PRODUCT_ID_DONGLE = 0x5045
+PRODUCT_ID = PRODUCT_ID_WIRED  # Backwards compatibility alias
+
 VENDOR_HEX = "00003151"
-PRODUCT_HEX = "00005043"
+PRODUCT_HEX_WIRED = "00005043"
+PRODUCT_HEX_DONGLE = "00005045"
+SUPPORTED_PRODUCT_HEX = {
+    PRODUCT_HEX_WIRED: "wired",
+    PRODUCT_HEX_DONGLE: "2.4g",
+}
+
+# 2.4GHz Dongle raw transport opcodes
+DONGLE_CMD_SELECT_DEV = 0xF6  # [0xF6, 0x05] = mouse, [0xF6, 0x0A] = keyboard
+DONGLE_CMD_GET_STATUS = 0xF7  # [0xF7] -> [canRead, kbBat, mouseBat, kbOff, mouseOff, canSend]
+DONGLE_CMD_NOTICE_READ = 0xFC  # [0xFC] -> arm next getFeature to return buffered reply
+DONGLE_DEV_MOUSE = 0x05
 
 REPORT_LEN = 64
 MAX_DPI_STAGES = 6
@@ -143,6 +157,7 @@ class DpiStage:
 @dataclass
 class MouseState:
     connected: bool = False
+    connection_mode: str = "disconnected"  # "wired", "2.4g", "disconnected"
     hidraw_path: str = ""
     device_name: str = "Fantech YARI E WG14E"
     device_id: int = 0
@@ -182,6 +197,7 @@ class MouseState:
     def clone(self) -> "MouseState":
         return MouseState(
             connected=self.connected,
+            connection_mode=self.connection_mode,
             hidraw_path=self.hidraw_path,
             device_name=self.device_name,
             device_id=self.device_id,
@@ -221,13 +237,16 @@ class MouseState:
         )
 
 
-def find_wg14e_hidraw() -> Optional[str]:
-    """Locate the vendor-defined HID feature interface (input2 / usage page 0xFFFF usage 0x02)."""
+def find_wg14e_device() -> Tuple[Optional[str], str]:
+    """Locate the vendor-defined HID feature interface for Wired (5043) or 2.4G Dongle (5045).
+
+    Returns (hidraw_path, mode) where mode is "wired", "2.4g", or "disconnected".
+    """
     hidraw_root = Path("/sys/class/hidraw")
     if not hidraw_root.exists():
-        return None
+        return None, "disconnected"
 
-    fallback: Optional[str] = None
+    fallback: Tuple[Optional[str], str] = (None, "disconnected")
     for entry in sorted(hidraw_root.iterdir()):
         uevent_path = entry / "device" / "uevent"
         if not uevent_path.exists():
@@ -236,24 +255,35 @@ def find_wg14e_hidraw() -> Optional[str]:
             uevent = uevent_path.read_text(errors="ignore")
         except OSError:
             continue
-        if f"{VENDOR_HEX}:{PRODUCT_HEX}" not in uevent.upper():
+
+        uevent_upper = uevent.upper()
+        matched_mode: Optional[str] = None
+        for prod_hex, mode in SUPPORTED_PRODUCT_HEX.items():
+            if f"{VENDOR_HEX}:{prod_hex}" in uevent_upper:
+                matched_mode = mode
+                break
+        if matched_mode is None:
             continue
 
         dev_path = f"/dev/{entry.name}"
         desc_path = entry / "device" / "report_descriptor"
         try:
             desc = desc_path.read_bytes()
-            # Vendor page 0xFFFF (06 ff ff) + Usage 0x02 (09 02) + Feature report (b1 02)
             if b"\x06\xff\xff\x09\x02" in desc:
-                return dev_path
+                return dev_path, matched_mode
         except OSError:
             pass
 
         if "input2" in uevent:
-            return dev_path
-        fallback = dev_path
+            return dev_path, matched_mode
+        fallback = (dev_path, matched_mode)
 
     return fallback
+
+
+def find_wg14e_hidraw() -> Optional[str]:
+    path, _mode = find_wg14e_device()
+    return path
 
 
 def read_bt_battery_upower() -> Optional[int]:
@@ -374,17 +404,22 @@ def build_set_dpi_packet(profile: int, active_idx: int, stages: List[DpiStage]) 
 
 
 class Wg14eController:
-    """Thread-safe HID feature report client for Fantech YARI E (WG14E)."""
+    """Thread-safe HID feature report client for Fantech YARI E (WG14E).
 
-    def __init__(self, hidraw_path: Optional[str] = None):
+    Supports both direct USB-C Wired mode (3151:5043) and the 2.4GHz StrikeSpeed
+    wireless dongle (3151:5045, with live battery percentage via 0xF7).
+    """
+
+    def __init__(self, hidraw_path: Optional[str] = None, mode: Optional[str] = None):
         self._hidraw_path = hidraw_path
+        self._mode = mode or "disconnected"
         self._io_lock = threading.Lock()
 
-    def _resolve_path(self) -> Optional[str]:
-        if self._hidraw_path and os.path.exists(self._hidraw_path):
-            return self._hidraw_path
-        self._hidraw_path = find_wg14e_hidraw()
-        return self._hidraw_path
+    def _resolve_device(self) -> Tuple[Optional[str], str]:
+        path, mode = find_wg14e_device()
+        self._hidraw_path = path
+        self._mode = mode
+        return path, mode
 
     def _send_feature(self, fd: int, payload: bytes) -> None:
         buf = bytearray(REPORT_LEN + 1)
@@ -398,29 +433,86 @@ class Wg14eController:
         fcntl.ioctl(fd, _hidiocgfeature(REPORT_LEN + 1), buf)
         return bytes(buf[1:])
 
+    def _dongle_get_status(self, fd: int) -> Tuple[bool, int, bool, bool]:
+        """Query 2.4GHz dongle status (0xF7).
+
+        Returns (can_read, mouse_battery_pct, mouse_online, can_send).
+        """
+        self._send_feature(fd, bytes([DONGLE_CMD_GET_STATUS]))
+        time.sleep(0.018)
+        r = self._get_feature(fd)
+        can_read = r[0] == 1
+        mouse_bat = r[2]
+        mouse_online = r[4] == 0
+        can_send = r[5] == 1
+        return can_read, mouse_bat, mouse_online, can_send
+
+    def _dongle_select_mouse(self, fd: int) -> None:
+        self._send_feature(fd, bytes([DONGLE_CMD_SELECT_DEV, DONGLE_DEV_MOUSE]))
+        time.sleep(0.025)
+
+    def _dongle_wait_can_send(self, fd: int, retries: int = 8) -> bool:
+        for _ in range(retries):
+            _cr, _bat, _on, can_send = self._dongle_get_status(fd)
+            if can_send:
+                return True
+            time.sleep(0.03)
+        return False
+
+    def _dongle_wait_and_read(self, fd: int, retries: int = 12) -> Optional[bytes]:
+        for _ in range(retries):
+            can_read, _bat, _on, _cs = self._dongle_get_status(fd)
+            if can_read:
+                self._send_feature(fd, bytes([DONGLE_CMD_NOTICE_READ]))
+                time.sleep(0.02)
+                return self._get_feature(fd)
+            time.sleep(0.03)
+        return None
+
+    def _exchange_fd(self, fd: int, mode: str, payload: bytes, delay: float = 0.045) -> Optional[bytes]:
+        if mode == "2.4g":
+            if not self._dongle_wait_can_send(fd):
+                return None
+            self._send_feature(fd, payload)
+            time.sleep(0.03)
+            return self._dongle_wait_and_read(fd)
+        self._send_feature(fd, payload)
+        time.sleep(delay)
+        return self._get_feature(fd)
+
+    def _send_only_fd(self, fd: int, mode: str, payload: bytes, delay: float = 0.06) -> bool:
+        if mode == "2.4g":
+            self._dongle_select_mouse(fd)
+            if not self._dongle_wait_can_send(fd):
+                return False
+            self._send_feature(fd, payload)
+            time.sleep(max(delay, 0.06))
+            return True
+        self._send_feature(fd, payload)
+        time.sleep(delay)
+        return True
+
     def query(self, cmd: List[int], delay: float = 0.045) -> Optional[bytes]:
         with self._io_lock:
-            path = self._resolve_path()
+            path, mode = self._resolve_device()
             if not path:
                 return None
             fd = os.open(path, os.O_RDWR)
             try:
-                self._send_feature(fd, encode_bit7(cmd))
-                time.sleep(delay)
-                return self._get_feature(fd)
+                if mode == "2.4g":
+                    self._dongle_select_mouse(fd)
+                return self._exchange_fd(fd, mode, encode_bit7(cmd), delay=delay)
             finally:
                 os.close(fd)
 
     def send_command(self, payload: bytes, delay: float = 0.06) -> bool:
         with self._io_lock:
-            path = self._resolve_path()
+            path, mode = self._resolve_device()
             if not path:
                 return False
             fd = os.open(path, os.O_RDWR)
             try:
-                self._send_feature(fd, payload)
-                time.sleep(delay)
-                return True
+                return self._send_only_fd(fd, mode, payload, delay=delay)
             finally:
                 os.close(fd)
 
@@ -432,39 +524,54 @@ class Wg14eController:
             state.battery_source = "Bluetooth (UPower)"
 
         with self._io_lock:
-            path = self._resolve_path()
+            path, mode = self._resolve_device()
             if not path:
                 state.connected = False
+                state.connection_mode = "disconnected"
                 return state
 
             state.hidraw_path = path
+            state.connection_mode = mode
             fd = os.open(path, os.O_RDWR)
             try:
+                if mode == "2.4g":
+                    self._dongle_select_mouse(fd)
+                    _cr, mouse_bat, mouse_online, _cs = self._dongle_get_status(fd)
+                    if 0 <= mouse_bat <= 100:
+                        state.battery_percent = mouse_bat
+                        state.battery_source = "2.4G Wireless"
+                    if not mouse_online:
+                        state.connected = False
+                        return state
+                else:
+                    if state.battery_percent is None:
+                        state.battery_source = "USB-C Wired"
+
                 # 1. Firmware version & device ID
-                self._send_feature(fd, encode_bit7([CMD_GET_VERSION_ID]))
-                time.sleep(0.045)
-                r_ver = self._get_feature(fd)
-                dev_id, fw = parse_version_id(r_ver)
-                state.device_id = dev_id
-                state.fw_version = fw
+                r_ver = self._exchange_fd(fd, mode, encode_bit7([CMD_GET_VERSION_ID]))
+                if r_ver:
+                    dev_id, fw = parse_version_id(r_ver)
+                    state.device_id = dev_id
+                    state.fw_version = fw
 
                 # 2. All core parameters
-                self._send_feature(fd, encode_bit7([CMD_GET_ALL_PARAMS]))
-                time.sleep(0.045)
-                r_all = self._get_feature(fd)
-                parse_all_params(r_all, state)
+                r_all = self._exchange_fd(fd, mode, encode_bit7([CMD_GET_ALL_PARAMS]))
+                if r_all:
+                    parse_all_params(r_all, state)
 
                 # 3. DPI stages & colors
-                self._send_feature(fd, encode_bit7([CMD_GET_DPI, state.current_profile]))
-                time.sleep(0.045)
-                r_dpi = self._get_feature(fd)
-                parse_dpi_response(r_dpi, state)
+                r_dpi = self._exchange_fd(
+                    fd, mode, encode_bit7([CMD_GET_DPI, state.current_profile])
+                )
+                if r_dpi:
+                    parse_dpi_response(r_dpi, state)
 
                 # 4. Onboard button mappings
-                self._send_feature(fd, encode_bit7([CMD_GET_BUTTONS, state.current_profile, 1]))
-                time.sleep(0.045)
-                r_btn = self._get_feature(fd)
-                parse_buttons_response(r_btn, state)
+                r_btn = self._exchange_fd(
+                    fd, mode, encode_bit7([CMD_GET_BUTTONS, state.current_profile, 1])
+                )
+                if r_btn:
+                    parse_buttons_response(r_btn, state)
 
                 state.connected = True
             finally:

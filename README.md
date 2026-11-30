@@ -46,9 +46,10 @@ The **Fantech YARI E (WG14E)** wireless gaming mouse (`3151:5043`, PixArt PAW331
 
 Targets the RongYuan RY6601 HID Feature Report protocol (`3151:5043`, Usage Page `0xFFFF`, Usage `0x02`):
 
-| Mouse Model | USB VID:PID | DPI & LED | Polling / Debounce / LOD | Sensor Tuning |
-| :--- | :--- | :---: | :---: | :---: |
-| **Fantech YARI E (`WG14E`)** | `3151:5043` | Yes | Yes | Yes |
+| Mouse Model | USB VID:PID | Live Battery | DPI & LED | Polling / Debounce / LOD | Buttons & Sensor |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Fantech YARI E (`WG14E` — 2.4GHz Dongle)** | `3151:5045` | Yes (`0–100%`) | Yes | Yes | Yes |
+| **Fantech YARI E (`WG14E` — USB-C Wired)** | `3151:5043` | LED / Wired | Yes | Yes | Yes |
 
 > Have another Fantech or RongYuan (`3151:*`) mouse? Open a [Hardware Support issue](.github/ISSUE_TEMPLATE/hardware_support.md) with your `lsusb` and `hidraw` report descriptor!
 

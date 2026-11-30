@@ -682,7 +682,8 @@ class FantechMouseWindow(Adw.ApplicationWindow):
             self._status_dot.remove_css_class("status-dot-off")
             if st.connected:
                 self._status_dot.add_css_class("status-dot-on")
-                self._device_lbl.set_label(f"{st.device_name} · {st.fw_version}")
+                mode_tag = "2.4G" if st.connection_mode == "2.4g" else "Wired"
+                self._device_lbl.set_label(f"WG14E · {mode_tag} · {st.fw_version}")
             else:
                 self._status_dot.add_css_class("status-dot-off")
                 self._device_lbl.set_label("WG14E Disconnected")
@@ -791,9 +792,9 @@ class FantechMouseWindow(Adw.ApplicationWindow):
                 f"{st.polling_rate} Hz · {st.debounce_ms} ms · {st.lod_mm} mm LOD"
             )
             if st.battery_percent is not None:
-                self._chip_battery.set_label(f"Battery {st.battery_percent}% ({st.battery_source})")
+                self._chip_battery.set_label(f"Battery {st.battery_percent}% · {st.battery_source}")
             else:
-                self._chip_battery.set_label("2.4G / USB · LED Indicator")
+                self._chip_battery.set_label(f"{st.battery_source} · LED Indicator")
 
             # Visualizer
             self._visualizer.update_visual(
